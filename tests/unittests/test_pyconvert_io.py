@@ -1,0 +1,221 @@
+"""Loading and writing through pyconvert, on synthetic data (no DICOM cohort needed)."""
+
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).parent.parent.absolute()))
+
+import numpy as np
+import pydicom
+import pytest
+import SimpleITK as sitk
+import torch
+from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.sequence import Sequence
+from pydicom.uid import ExplicitVRLittleEndian, RTPlanStorage, generate_uid
+
+from pydosert.data import Beam, BeamSequence, Patient
+from pydosert.data.exporters import export_dose_dicom, export_nifti
+from pydosert.data.loaders import _pad_patient_to_cylinder, load_case
+from pydosert.data.utils.dicom_utils import fetch_plan_data, load_dose, match_structure_names
+
+N_LEAVES = 4
+ISO_XYZ = (10.0, -20.0, 30.0)
+METERSET = 150.0
+FRACTIONS = 5
+
+
+def _device(device_type: str, positions: list[float]) -> Dataset:
+    ds = Dataset()
+    ds.RTBeamLimitingDeviceType = device_type
+    ds.LeafJawPositions = positions
+    return ds
+
+
+def _control_point(index: int, gantry: float, weight: float, leaves: list[float] | None) -> Dataset:
+    cp = Dataset()
+    cp.ControlPointIndex = index
+    cp.GantryAngle = gantry
+    cp.CumulativeMetersetWeight = weight
+    cp.SourceToSurfaceDistance = 950.0
+    if index == 0:
+        cp.GantryRotationDirection = "CW"
+        cp.BeamLimitingDeviceAngle = 90.0
+        cp.IsocenterPosition = list(ISO_XYZ)
+        cp.NominalBeamEnergy = 6
+    if leaves is not None:
+        cp.BeamLimitingDevicePositionSequence = Sequence([
+            _device("ASYMX", [-50.0, 50.0]),
+            _device("ASYMY", [-40.0, 45.0]),
+            _device("MLCX", leaves),
+        ])
+    return cp
+
+
+def _beam(number: int, control_points: list[Dataset]) -> Dataset:
+    beam = Dataset()
+    beam.BeamNumber = number
+    beam.BeamName = f"B{number}"
+    beam.BeamType = "DYNAMIC"
+    beam.RadiationType = "PHOTON"
+    beam.TreatmentDeliveryType = "TREATMENT"
+    beam.SourceAxisDistance = 1000.0
+    beam.TreatmentMachineName = "Synthetic"
+    mlc = Dataset()
+    mlc.RTBeamLimitingDeviceType = "MLCX"
+    mlc.NumberOfLeafJawPairs = N_LEAVES
+    mlc.LeafPositionBoundaries = [-20.0, -10.0, 0.0, 10.0, 20.0]
+    beam.BeamLimitingDeviceSequence = Sequence([
+        _device("ASYMX", []), _device("ASYMY", []), mlc,
+    ])
+    for device in beam.BeamLimitingDeviceSequence[:2]:
+        del device.LeafJawPositions
+        device.NumberOfLeafJawPairs = 1
+    beam.NumberOfControlPoints = len(control_points)
+    beam.FinalCumulativeMetersetWeight = 1.0
+    beam.ControlPointSequence = Sequence(control_points)
+    return beam
+
+
+@pytest.fixture
+def plan_path(tmp_path: Path) -> Path:
+    """An RTPLAN with a 3-CP arc (its middle CP inherits the device positions) and a 2-CP static field."""
+    arc = _beam(1, [
+        _control_point(0, 0.0, 0.0, [-5.0, -6.0, -7.0, -8.0, 5.0, 6.0, 7.0, 8.0]),
+        _control_point(1, 10.0, 0.25, None),
+        _control_point(2, 20.0, 1.0, [-1.0, -2.0, -3.0, -4.0, 1.0, 2.0, 3.0, 4.0]),
+    ])
+    static = _beam(2, [
+        _control_point(0, 90.0, 0.0, [-9.0] * N_LEAVES + [9.0] * N_LEAVES),
+        _control_point(1, 90.0, 1.0, None),
+    ])
+
+    meta = FileMetaDataset()
+    meta.MediaStorageSOPClassUID = RTPlanStorage
+    meta.MediaStorageSOPInstanceUID = generate_uid()
+    meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = Dataset()
+    ds.file_meta = meta
+    ds.SOPClassUID = RTPlanStorage
+    ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+    ds.Modality = "RTPLAN"
+    ds.PatientID = "SYNTH"
+    ds.PatientName = "Synthetic^Patient"
+    ds.PatientSex = "O"
+    ds.PatientBirthDate = ""
+    ds.StudyInstanceUID = generate_uid()
+    ds.SeriesInstanceUID = generate_uid()
+    ds.FrameOfReferenceUID = generate_uid()
+    ds.StudyDate, ds.StudyTime, ds.StudyID, ds.SeriesNumber = "20260101", "120000", "1", 1
+    ds.RTPlanLabel = "synthetic"
+    group = Dataset()
+    group.FractionGroupNumber = 1
+    group.NumberOfFractionsPlanned = FRACTIONS
+    group.NumberOfBeams = 2
+    refs = []
+    for number in (1, 2):
+        ref = Dataset()
+        ref.ReferencedBeamNumber = number
+        ref.BeamMeterset = METERSET
+        refs.append(ref)
+    group.ReferencedBeamSequence = Sequence(refs)
+    ds.FractionGroupSequence = Sequence([group])
+    setups = []
+    for number in (1, 2):
+        setup = Dataset()
+        setup.PatientSetupNumber = number
+        setup.PatientPosition = "HFS"
+        setups.append(setup)
+    ds.PatientSetupSequence = Sequence(setups)
+    ds.BeamSequence = Sequence([arc, static])
+    for beam in ds.BeamSequence:
+        beam.ReferencedPatientSetupNumber = beam.BeamNumber
+
+    path = tmp_path / "rtplan.dcm"
+    ds.save_as(path, enforce_file_format=True)
+    return path
+
+
+@pytest.fixture
+def patient() -> Patient:
+    rng = np.random.default_rng(0)
+    shape = (6, 8, 10)
+    ct = torch.from_numpy(rng.uniform(-1000.0, 1500.0, shape))
+    dose = torch.from_numpy(rng.uniform(0.0, 2.0, shape).astype(np.float32))
+    body = torch.zeros(shape, dtype=torch.bool)
+    body[1:5, 2:6, 3:8] = True
+    return Patient(ct_tensor=ct, dose=dose, structures={"Body": body, "PTV": body & (ct > 0)},
+                   resolution=(3.0, 2.5, 2.0), number_of_fractions=FRACTIONS, origin=(-7.5, -10.0, -9.0))
+
+
+def test_match_structure_names():
+    available = ["Blase", "PTV_Prostata", "z_opt_PTV", "External"]
+    assert match_structure_names(None, available) == {name: name for name in available}
+    assert match_structure_names(["Bladder", "ptv", "Rectum"], available) == {
+        "Bladder": "Blase",       # synonym, matched case-insensitively
+        "ptv": "PTV_Prostata",    # substring, first match
+    }
+
+
+def test_fetch_plan_data_arc(plan_path):
+    plans = fetch_plan_data(plan_path)
+    assert len(plans) == 2
+    key = next(k for k in plans if k.endswith("_1"))
+    beams, fractions = plans[key]
+    assert fractions == FRACTIONS
+    assert len(beams) == 3
+
+    seq = BeamSequence.from_beams(beams)
+    np.testing.assert_allclose(seq.mus.numpy(), [0.0, 0.25 * METERSET, 0.75 * METERSET])
+    np.testing.assert_allclose(np.degrees(seq.gantry_angles.numpy()), [0.0, 10.0, 20.0])
+    np.testing.assert_allclose(np.degrees(seq.collimator_angles.numpy()), 90.0)
+    assert seq.leaf_positions.shape == (3, N_LEAVES, 2)
+    np.testing.assert_allclose(seq.leaf_positions[0, :, 0].numpy(), [-5.0, -6.0, -7.0, -8.0])
+    np.testing.assert_allclose(seq.leaf_positions[1].numpy(), seq.leaf_positions[0].numpy())   # inherited
+    np.testing.assert_allclose(seq.jaw_positions.numpy(), [[-40.0, 45.0]] * 3)
+    assert seq.iso_center == ISO_XYZ[::-1]
+    assert seq.sid == 1000.0
+
+
+def test_static_field_delivers_its_meterset(plan_path):
+    plans = fetch_plan_data(plan_path)
+    beams, _ = plans[next(k for k in plans if k.endswith("_2"))]
+    seq = BeamSequence.from_beams(beams)
+    np.testing.assert_allclose(seq.mus.numpy(), [0.0, METERSET])
+    np.testing.assert_allclose(seq.to_delivery().mus.numpy(), [METERSET])
+
+
+def test_export_dose_dicom_roundtrip(patient, plan_path, tmp_path):
+    path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "out")
+    image, name = load_dose(path)
+
+    total = patient.dose.numpy() * FRACTIONS
+    scaling = total.max() / (2 ** 16 - 1)
+    np.testing.assert_allclose(sitk.GetArrayFromImage(image), total, atol=scaling)
+    np.testing.assert_allclose(image.GetSpacing(), patient.resolution[::-1])
+    np.testing.assert_allclose(image.GetOrigin(), patient.origin[::-1])
+    assert name == str(pydicom.dcmread(plan_path).SOPInstanceUID)
+
+
+def test_nifti_roundtrip(patient, tmp_path):
+    export_nifti(patient, tmp_path)
+    loaded, beams = load_case(tmp_path, crop_volume=False, new_spacing=patient.resolution, device="cpu")
+
+    assert beams == []
+    np.testing.assert_allclose(loaded.origin, patient.origin, atol=1e-4)
+    np.testing.assert_allclose(loaded._ct_tensor.numpy(), patient._ct_tensor.numpy(), atol=1e-3)
+    np.testing.assert_allclose(loaded.dose.numpy(), patient.dose.numpy() * FRACTIONS, rtol=1e-6)
+    assert set(loaded.structures) == set(patient.structures)
+    for name, mask in patient.structures.items():
+        assert torch.equal(loaded.structures[name], mask)
+
+
+def test_padding_keeps_isocentre_in_place(patient):
+    seq = BeamSequence.from_beams([
+        Beam.create(0.0, number_of_leaf_pairs=N_LEAVES, iso_center=(9.0, 8.0, 3.0), device="cpu")
+    ])
+    padded, (padded_seq,) = _pad_patient_to_cylinder(patient, [seq])
+    assert padded.dose.shape != patient.dose.shape
+    before = np.add(patient.origin, seq.iso_center)
+    after = np.add(padded.origin, padded_seq.iso_center)
+    np.testing.assert_allclose(after, before)

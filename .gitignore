@@ -13,6 +13,7 @@ dist/
 *.gif
 *.mp4
 *.png
+!assets/logo/*.png
 *.keras
 *.dcm
 *egg-info

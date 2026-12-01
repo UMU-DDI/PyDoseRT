@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 PyDoseRT uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This changelog was introduced after releasing version 1.3.0.
 
+## [Unreleased]
+
+### Added
+- [pyconvert](https://pypi.org/project/pyconvert/) is now a dependency and reads all DICOM: `load_dicom` and the `dicom_utils` readers keep their signatures and return values, but parse through pyconvert's CT, RTDOSE, RTPLAN and RTSTRUCT handlers. On the GoldAtlas and Umeå cases the loaded CT, masks and beams are bit-identical to 1.5.0 and the dose agrees to 1e-6 Gy; CT loading is about 4x faster.
+- `load_case` loads a pyconvert `Case` (or a folder: NIfTI via `Case.from_nifti`, otherwise `Case.from_dicom`) into the same `(Patient, list[BeamSequence])` as `load_dicom`. NIfTI cases with pyconvert headers or a pyconvert ROI config can now be read; a dose stored only per beam is summed.
+- `pydosert.data.exporters`: `export_dose_dicom` writes a dose on the patient grid as an RTDOSE referencing an RTPLAN (scaled to the total dose), and `export_nifti` writes CT, dose and masks as NIfTI with pyconvert's headers, which `load_case` reads back.
+- `Patient.origin`: the patient-coordinate position (z, y, x) of voxel [0, 0, 0], set by `load_dicom`/`load_case` and moved by `pad_to_cylinder`. Exports need it; the engine does not use it.
+- `dicom_utils.match_structure_names`, `plan_to_beams`, `ct_to_sitk`, `dose_to_sitk` and `image_to_sitk`, shared by the DICOM and `Case` paths.
+- The PyDoseRT logo, in `assets/logo`.
+
+### Changed
+- `rt-utils` is no longer a dependency (pyconvert carries its own RTSTRUCT reader); `pydicom` now requires 3.0 or newer, as pyconvert does.
+- RTDOSE files must be in Gy and of `DoseSummationType` PLAN or BEAM, and CT series and dose grids must be axial with uniform slice spacing; pyconvert refuses anything else with an error naming the file instead of loading it wrongly. A CT folder holding several series uses the one with the most slices.
+
+### Fixed
+- `load_dicom(struct_names=None)`, its default, crashed instead of loading every structure.
+- `load_dicom(dose_path=None)` or `plan_path=None` crashed; they now load no dose or no beams. A `str` path is accepted where a `Path` was required.
+- ROI synonyms (e.g. `Bladder` -> `Blase`) only matched all-lowercase ROI names.
+- A two-control-point (static) beam put its whole meterset on the first control point, so `to_delivery()` gave it 0 MU. Its MU now sits on the second control point, as for every other beam. Device positions omitted at a control point (step-and-shoot) are inherited from the previous one, metersets are matched to beams by number, and cumulative meterset weights are normalised by `FinalCumulativeMetersetWeight`.
+- CT slices are rescaled with their own slope and intercept, and pixel spacing is read as (row, column).
+
 ## [1.5.0]
 
 ### Added

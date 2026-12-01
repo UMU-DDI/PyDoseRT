@@ -1,4 +1,4 @@
-# PyDoseRT
+# <img src="https://raw.githubusercontent.com/UMU-DDI/PyDoseRT/main/assets/logo/pydosert_icon.png" alt="PyDoseRT logo" height="64" align="absmiddle"> PyDoseRT
 
 A **differentiable radiation therapy dose calculation engine** for automated treatment planning, built on PyTorch.
 
@@ -14,10 +14,11 @@ PyDoseRT implements a physics-based **pencil beam convolution model** with full 
 
 - **Fully Differentiable**: All operations support automatic differentiation for gradient-based optimization
 - **Physics-Based Modeling**: Pencil beam convolution with tissue heterogeneity, scatter, and penumbra effects
-- **DICOM Integration**: Native support for CT, RTDOSE, RTPLAN, and RTSTRUCT files
-  - Load existing treatment plans from TPS systems
+- **DICOM and NIfTI Integration**: CT, RTDOSE, RTPLAN and RTSTRUCT, read through [pyconvert](https://pypi.org/project/pyconvert/)
+  - Load existing treatment plans from TPS systems (`load_dicom`), or whole DICOM/NIfTI cases (`load_case`)
   - Import patient CT scans and structure sets
   - Validate calculated dose against reference RTDOSE
+  - Export calculated dose as RTDOSE and cases as NIfTI (`pydosert.data.exporters`)
 - **GPU Accelerated**: CUDA-optimized computations for fast dose calculations
   - Sequential processing mode for memory-efficient computation
   - Parallel processing for maximum speed
@@ -384,6 +385,13 @@ Contributions are welcome! Please:
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+## Logo
+
+Transparent PNGs of the PyDoseRT logo are in [assets/logo](assets/logo):
+- [`pydosert_icon.png`](assets/logo/pydosert_icon.png): icon only
+- [`pydosert_logo_dark_text.png`](assets/logo/pydosert_logo_dark_text.png): with dark text, for light backgrounds
+- [`pydosert_logo_light_text.png`](assets/logo/pydosert_logo_light_text.png): with light text, for dark backgrounds
 
 ## Support
 

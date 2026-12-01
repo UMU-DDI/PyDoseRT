@@ -8,7 +8,18 @@ import torch
 from dataclasses import replace
 from pathlib import Path
 import numpy as np
-from pydosert.data.utils.dicom_utils import load_ct_series, load_structures, load_dose, fetch_plan_data
+from pyconvert.case import Case
+from pyconvert.constants import Modality
+from pydosert.data.utils.dicom_utils import (
+    ct_to_sitk,
+    fetch_plan_data,
+    image_to_sitk,
+    load_ct_series,
+    load_dose,
+    load_structures,
+    match_structure_names,
+    plan_to_beams,
+)
 from pydosert.data import Patient, BeamSequence
 import SimpleITK as sitk
 from typing import List, Dict, Any, Tuple
@@ -134,13 +145,18 @@ def _pad_patient_to_cylinder(patient: 'Patient', beam_sequences: list) -> tuple[
     volumes = [patient._ct_tensor, patient.dose] + [patient.structures[n] for n in names]
     fills = [-1000.0, 0.0] + [0] * len(names)
     keep = [i for i, v in enumerate(volumes) if v is not None]
-    padded, new_iso, _ = pad_to_cylinder([volumes[i] for i in keep], patient.resolution, iso,
-                                         radius, [fills[i] for i in keep])
+    padded, new_iso, pad_info = pad_to_cylinder([volumes[i] for i in keep], patient.resolution, iso,
+                                                radius, [fills[i] for i in keep])
     out = dict(zip(keep, padded))
+    origin = patient.origin
+    if origin is not None:
+        res = patient.resolution
+        origin = (origin[0], origin[1] - pad_info["d_before"] * res[1], origin[2] - pad_info["w_before"] * res[2])
     patient = Patient(ct_tensor=out.get(0), dose=out.get(1),
                       structures={n: out[2 + k] for k, n in enumerate(names) if 2 + k in out},
                       resolution=patient.resolution,
-                      number_of_fractions=patient.number_of_fractions)
+                      number_of_fractions=patient.number_of_fractions,
+                      origin=origin)
     return patient, [replace(s, iso_center=new_iso) for s in beam_sequences]
 
 
@@ -162,8 +178,8 @@ def load_dicom(
     
     Args:
         ct_folder (Path): Path to folder containing CT DICOM files.
-        dose_path (List[Path] | Path | None): Path(s) to RTDOSE file(s).
-        plan_path (Path | None): Path to RTPLAN file.
+        dose_path (List[Path] | Path | None): Path(s) to RTDOSE file(s); None loads no dose.
+        plan_path (Path | None): Path to RTPLAN file; None loads no beams.
         struct_path (Path | None): Path to RTSTRUCT file.
         struct_names (List[str] | None): List of structure names to load (None = all).
         use_delivery (bool): If True, configure for delivery positions (N averaged).
@@ -186,28 +202,111 @@ def load_dicom(
         - BeamSequence contains N+1 raw control points from DICOM
         - Call beam_seq.to_delivery() before dose calculation
     """
-    ct_series, ref = load_ct_series(ct_folder)
+    ct_series, _ = load_ct_series(ct_folder)
     structures = load_structures(ct_series, ct_folder, struct_path, struct_names=struct_names)
 
-    if isinstance(dose_path, Path):
-        dose_path = [ dose_path ]
-
-    if isinstance(plan_path, Path):
-        plan_path = [ plan_path ]
-
+    if isinstance(dose_path, (str, Path)):
+        dose_path = [dose_path]
     doses = dict()
-    for path in dose_path:
+    for path in dose_path or []:
         dose, plan_ref = load_dose(path)
         doses[plan_ref] = dose
 
-    # If RTPLAN is available, use it to determine isocenter
-    if plan_path is not None:
-        plans = fetch_plan_data(plan_path[0])
-    
+    if isinstance(plan_path, (list, tuple)):
+        plan_path = plan_path[0]
+    plans = fetch_plan_data(plan_path) if plan_path is not None else {}
+
+    return _build_patient(ct_series, structures, doses, plans, use_delivery=use_delivery, new_spacing=new_spacing,
+                          crop_volume=crop_volume, pad_to_cylinder=pad_to_cylinder, device=device, dtype=dtype)
+
+
+def load_case(
+    case: Case | Path | str,
+    struct_names: list[str] | None = None,
+    roi_config_path: Path | None = None,
+    use_delivery: bool = False,
+    new_spacing: tuple[float, float, float] = (2.0, 2.0, 2.0),
+    crop_volume: bool = True,
+    pad_to_cylinder: bool = False,
+    device: torch.device | str = 'cuda',
+    dtype: torch.dtype = torch.float32,
+) -> tuple['Patient', list['BeamSequence']]:
+    """
+    Load a pyconvert Case, from DICOM or NIfTI, into a Patient and its BeamSequences.
+
+    A path is opened with pyconvert: a folder holding NIfTI files with ``Case.from_nifti``
+    (files identified from pyconvert's headers, or by the ``file_mapping`` of
+    ``roi_config_path``), any other folder with ``Case.from_dicom`` for CT, RTSTRUCT, RTPLAN
+    and RTDOSE, whose files must then sit directly in that folder. Of several handlers of one
+    modality the first is used; the plan is the one the dose references, if loaded. A dose
+    stored only per beam is summed. Without a plan no beams are returned.
+
+    Args:
+        case (Case | Path | str): A loaded pyconvert Case, or the folder to load one from.
+        struct_names (List[str] | None): Structures to load, matched as in ``load_dicom`` (None = all).
+        roi_config_path (Path | None): pyconvert ROI config (name harmonisation for DICOM,
+            file mapping for NIfTI), used only when ``case`` is a path.
+        use_delivery, new_spacing, crop_volume, pad_to_cylinder, device, dtype: As in ``load_dicom``.
+
+    Returns:
+        tuple[Patient, list[BeamSequence]]: As ``load_dicom``.
+    """
+    if not isinstance(case, Case):
+        path = Path(case)
+        if any(path.glob("*.nii*")):
+            case = Case.from_nifti(path, roi_config_path=roi_config_path)
+        else:
+            modalities = [Modality.CT, Modality.RTSTRUCT, Modality.RTPLAN, Modality.RTDOSE]
+            case = Case.from_dicom(path, roi_config_path=roi_config_path, modalities=modalities)
+
+    ct_series = ct_to_sitk(case.get_handler(Modality.CT))
+
+    structures = {}
+    structure_set = case.get_handler(Modality.RTSTRUCT)
+    if structure_set is not None:
+        by_name = {s.name: s for s in structure_set.structures.values()}
+        for req_name, name in match_structure_names(struct_names, list(by_name)).items():
+            s = by_name[name]
+            if s.source_format == "dicom":
+                mask = sitk.GetImageFromArray(np.transpose(s.mask.astype(np.float32), (2, 1, 0)))
+                mask.CopyInformation(ct_series)
+            else:
+                mask = image_to_sitk(s.mask.astype(np.float32), s.input_voxel_size, s.image_positions[0])
+            structures[req_name] = mask
+
+    doses = {}
+    plan_uid = None
+    dose = case.get_handler(Modality.RTDOSE)
+    if dose is not None:
+        plan_uid = dose.referenced_uids.get("ReferencedRTPlanSOPInstanceUID")
+        array = dose.dose_distributions.get(0)
+        if array is None:
+            array = sum(dose.dose_distributions.values())
+        doses[plan_uid or ""] = image_to_sitk(array.astype(np.float32), dose.input_voxel_size, dose.image_positions[0])
+
+    plan = case.get_handler(Modality.RTPLAN, uid=plan_uid) or case.get_handler(Modality.RTPLAN)
+    plans = plan_to_beams(plan) if plan is not None else {}
+
+    return _build_patient(ct_series, structures, doses, plans, use_delivery=use_delivery, new_spacing=new_spacing,
+                          crop_volume=crop_volume, pad_to_cylinder=pad_to_cylinder, device=device, dtype=dtype)
+
+
+def _build_patient(
+    ct_series: sitk.Image,
+    structures: dict[str, sitk.Image],
+    doses: dict[str, sitk.Image],
+    plans: dict[str, tuple[list, int]],
+    use_delivery: bool,
+    new_spacing: tuple[float, float, float],
+    crop_volume: bool,
+    pad_to_cylinder: bool,
+    device: torch.device | str,
+    dtype: torch.dtype,
+) -> tuple['Patient', list['BeamSequence']]:
+    """Resample loaded volumes onto one grid and build the Patient and per-beam BeamSequences."""
     new_spacing_sitk = (new_spacing[2], new_spacing[1], new_spacing[0])  # sitk uses (x,y,z)
-    dose_ref = list(doses.keys())[0]
-    dose = doses[dose_ref]
-    _, num_fractions = list(plans.values())[0]
+    dose_ref, dose = next(iter(doses.items()), (None, None))
+    num_fractions = next(iter(plans.values()))[1] if plans else 1
     ct_resampled = resample_image_to_spacing(
         ct_series,
         new_spacing=new_spacing_sitk,
@@ -233,16 +332,18 @@ def load_dicom(
         resampled_structures_torch[name] = torch.from_numpy(struct_array)
 
     # 3. Resample dose to CT grid (linear interpolation)
-    dose_resampled = sitk.Resample(
-        dose,
-        ct_resampled,              # reference image
-        sitk.Transform(),
-        sitk.sitkLinear,
-        0.0,
-        dose.GetPixelID(),
-    )
-    dose_array = sitk.GetArrayFromImage(dose_resampled) / float(num_fractions)
-    dose_tensor = torch.from_numpy(dose_array)
+    dose_tensor = None
+    if dose is not None:
+        dose_resampled = sitk.Resample(
+            dose,
+            ct_resampled,              # reference image
+            sitk.Transform(),
+            sitk.sitkLinear,
+            0.0,
+            dose.GetPixelID(),
+        )
+        dose_array = sitk.GetArrayFromImage(dose_resampled) / float(num_fractions)
+        dose_tensor = torch.from_numpy(dose_array)
 
     # 4. Convert CT to torch
     ct_array = sitk.GetArrayFromImage(ct_resampled)  # (z, y, x)
@@ -263,7 +364,8 @@ def load_dicom(
         structures=resampled_structures_torch,
         dose=dose_tensor,
         resolution=new_spacing,
-        number_of_fractions=num_fractions
+        number_of_fractions=num_fractions,
+        origin=tuple(float(v) for v in origin),
     )
     
 
@@ -272,9 +374,8 @@ def load_dicom(
     for key, (seq, _) in plans.items():
         beam_sequence = BeamSequence.from_beams(seq).to(device).to(dtype)
 
-        if dose_ref in plans.keys():
-            if dose_ref != key:
-                continue
+        if dose_ref in plans and dose_ref != key:
+            continue
 
         beam_sequence = replace(
             beam_sequence,

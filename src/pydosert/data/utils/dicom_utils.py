@@ -1,14 +1,26 @@
-import pydicom
-import os
-import numpy as np
-import SimpleITK as sitk
-from rt_utils import RTStructBuilder
-from typing import Any, Optional, List
-import math
-from pydosert.data.beam import Beam
-import torch
+"""DICOM readers for PyDoseRT, backed by pyconvert.
 
-ROI_SYNONYM_CONFIG = {    
+pyconvert's handlers (CT, Dose, Plan, StructureSet) do the parsing; this module turns what they
+hold into the SimpleITK images and ``Beam`` lists the rest of PyDoseRT works with. The
+``*_to_sitk`` / ``plan_to_beams`` helpers accept handlers from either a DICOM or a NIfTI source.
+"""
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pydicom
+import SimpleITK as sitk
+import torch
+from pyconvert.handlers.data_reader import DataReader
+from pyconvert.handlers.dose import Dose
+from pyconvert.handlers.image import CT
+from pyconvert.handlers.plan.plan_handler import Plan
+from pyconvert.rt_utils.rtstruct_builder import RTSTRUCTBuilder
+
+from pydosert.data.beam import Beam
+
+ROI_SYNONYM_CONFIG = {
       "CTV": [
         "CTV", "CTV_Prostata", "CTV_Prostata_6000", "CTV_Prostata_gol_6000",
         "CTV_Samenblasen_gol_6000", "CTV_Prostata", "CTV:Prostata_6000", "zaa_CTV_Prostata_6000",
@@ -26,6 +38,118 @@ ROI_SYNONYM_CONFIG = {
       "Body": ["Körper", "Body", "Torso"]
     }
 
+
+def image_to_sitk(array_xyz: np.ndarray, spacing_xyz, origin_xyz, direction=None) -> sitk.Image:
+    """Wrap an (x, y, z) array, as pyconvert stores volumes, as a SimpleITK image (z, y, x)."""
+    image = sitk.GetImageFromArray(np.transpose(array_xyz, (2, 1, 0)))
+    image.SetSpacing([float(v) for v in spacing_xyz])
+    image.SetOrigin([float(v) for v in origin_xyz])
+    if direction is not None:
+        image.SetDirection([float(v) for v in direction])
+    return image
+
+
+def _spacing_xyz(handler) -> list[float]:
+    """Voxel spacing in float64 (pyconvert keeps image spacing in float32)."""
+    positions = handler.image_positions
+    dz = abs(positions[1][2] - positions[0][2])
+    dicom_files = getattr(handler, "dicom_files", None)
+    if dicom_files:
+        row_spacing, column_spacing = dicom_files[0].PixelSpacing
+        return [float(column_spacing), float(row_spacing), float(dz)]
+    return [float(handler.input_voxel_size[0]), float(handler.input_voxel_size[1]), float(dz)]
+
+
+def ct_to_sitk(ct: CT) -> sitk.Image:
+    """CT handler (DICOM or NIfTI) as a SimpleITK volume in HU, axes (z, y, x)."""
+    direction = None
+    if ct.dicom_files:
+        orientation = ct.dicom_files[0].ImageOrientationPatient
+        row_dir, col_dir = np.array(orientation[:3]), np.array(orientation[3:])
+        direction = np.concatenate([row_dir, col_dir, np.cross(row_dir, col_dir)])
+    return image_to_sitk(ct.image_array, _spacing_xyz(ct), ct.image_positions[0], direction)
+
+
+def dose_to_sitk(dose: Dose, key: int) -> sitk.Image:
+    """One dose of a pyconvert Dose handler (0 = plan dose, n = beam n) as float32 (z, y, x) in Gy."""
+    array = dose.dose_distributions[key].astype(np.float32)
+    return image_to_sitk(array, dose.input_voxel_size, dose.image_positions[0])
+
+
+def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
+    """
+    Convert a pyconvert Plan (from RTPLAN or pyconvert's plan JSON) into per-control-point Beams.
+
+    Each control point becomes a Beam: leaf_positions [N, 2] from MLCX, jaw_positions [2] from
+    the ASYMY (or Y) jaw, and mu the MU delivered on the way into that control point (zero at
+    the first), from pyconvert's normalised cumulative meterset weights.
+
+    Returns:
+        dict[str, tuple[list[Beam], int]]: Keyed by "{SOPInstanceUID}_{BeamNumber}", each value
+            is the list of per control-point Beam objects and the planned number of fractions.
+    """
+    fractions = plan.plan_info.get("Fractions")
+    number_of_fractions = int(fractions) if fractions is not None else 1
+    parameters = {}
+    for plan_beam in plan.beam_sequence:
+        info = plan_beam.beam_info
+        meterset = float(plan_beam.beam_meterset)
+        iso_x, iso_y, iso_z = (float(v) for v in plan_beam.isocenter)
+        collimator_angle = math.radians(float(info["BeamLimitingDeviceAngle"] or 0.0))
+        beam_data = []
+        old_mu_value = 0.0
+        for cp in plan_beam.control_points:
+            if not cp.is_active:
+                continue
+            jaws = cp.get_asym_y() if cp.get_asym_y() is not None else cp.get_pos_data("Y")
+            mu_value = meterset * float(cp.cumulative_meterset_weight)
+            beam_data.append(Beam(
+                gantry_angle=math.radians(cp.gantry_angle),
+                collimator_angle=collimator_angle,
+                ssd=cp.source_to_surface_distance,
+                mu=torch.from_numpy(np.array(mu_value - old_mu_value)),
+                leaf_positions=torch.from_numpy(np.asarray(cp.get_mlc_x(), dtype=np.float64)),
+                jaw_positions=torch.from_numpy(np.asarray(jaws, dtype=np.float64)),
+                field_size=(400, 400),
+                sid=float(info["SourceAxisDistance"]),
+                iso_center=(iso_z, iso_y, iso_x),
+            ))
+            old_mu_value = mu_value
+        if beam_data:
+            parameters[f"{plan.uid_set.sop_instance_uid}_{info['BeamNumber']}"] = (beam_data, number_of_fractions)
+    return parameters
+
+
+def match_structure_names(requested: list[str] | None, available: list[str]) -> dict[str, str]:
+    """
+    Map requested structure names to available ROI names.
+
+    A requested name matches an available name containing it (case-insensitive), then a
+    synonym from ROI_SYNONYM_CONFIG; unmatched names are skipped with a warning. None
+    requests every available ROI under its own name.
+    """
+    if requested is None:
+        return {name: name for name in available}
+
+    by_lower = {name.lower(): name for name in available}
+    matched_names = {}
+    for name in requested:
+        candidates = [a for a in available if name.lower() in a.lower()]
+        if len(candidates) > 1:
+            print(f"Warning: Multiple matches found for '{name}' in RTSTRUCT: {candidates}. Using the first match.")
+        if candidates:
+            matched_names[name] = candidates[0]
+            continue
+
+        synonyms = next((s for canonical, s in ROI_SYNONYM_CONFIG.items() if canonical.lower() == name.lower()), [])
+        synonym = next((by_lower[s.lower()] for s in synonyms if s.lower() in by_lower), None)
+        if synonym is None:
+            print(f"Warning: Structure '{name}' not found in RTSTRUCT and no suitable synonym found. Skipping.")
+            continue
+        matched_names[name] = synonym
+    return matched_names
+
+
 def load_ct_images(folder_path):
     """
     Load all CT-modality DICOM datasets from a folder.
@@ -34,32 +158,16 @@ def load_ct_images(folder_path):
         folder_path (str): Folder containing DICOM files.
 
     Returns:
-        list[pydicom.Dataset]: Datasets whose Modality is "CT" (unsorted).
+        list[pydicom.Dataset]: Datasets of SOP class CT Image Storage (unsorted).
     """
-    ct_images = []
+    return DataReader(Path(folder_path), DICOM_module=CT.dicom_module).dcm_files
 
-    for filename in os.listdir(folder_path):
-        file_path = os.path.join(folder_path, filename)
-
-        try:
-            ds = pydicom.dcmread(file_path)  # Read DICOM file
-
-            # Check if the file is a CT image
-            if hasattr(ds, "Modality") and ds.Modality == "CT":
-                ct_images.append(ds)
-
-        except Exception as e:
-            print(f"Skipping {filename}: {e}")  # Handle errors gracefully
-
-    return ct_images
 
 def load_ct_series(ct_folder):
     """
-    Load a CT series into a SimpleITK volume, applying rescale slope/intercept.
+    Load a CT series into a SimpleITK volume, with each slice rescaled to HU.
 
-    Slices are sorted by Z position and stacked; the resulting array is
-    transposed to (z, y, x) before being wrapped as a SimpleITK image with
-    spacing, origin and direction set from the DICOM metadata.
+    If the folder holds several CT series, the one with the most slices is used.
 
     Args:
         ct_folder (str): Folder containing CT DICOM files.
@@ -68,50 +176,13 @@ def load_ct_series(ct_folder):
         tuple[sitk.Image, pydicom.Dataset]: The CT volume (HU, axes z, y, x) and
             the first (reference) slice dataset.
     """
-    # Load and sort CT slices
-    slices = load_ct_images(ct_folder)
-    slices.sort(key=lambda s: float(s.ImagePositionPatient[2]))  # sort by Z position
+    ct = max(CT.from_dicom(Path(ct_folder)), key=lambda series: len(series.dicom_files))
+    return ct_to_sitk(ct), ct.dicom_files[0]
 
-    # Extract metadata from first slice
-    origin = np.array(slices[0].ImagePositionPatient, dtype=np.float64)
-    spacing = list(map(float, slices[0].PixelSpacing))
-    slice_thickness = float(slices[1].ImagePositionPatient[2] - slices[0].ImagePositionPatient[2])
-    spacing.append(abs(slice_thickness))
 
-    # Direction cosines (DICOM uses row, column, slice direction vectors)
-    orientation = slices[0].ImageOrientationPatient  # [row_x, row_y, row_z, col_x, col_y, col_z]
-    row_dir = np.array(orientation[:3])
-    col_dir = np.array(orientation[3:])
-    slice_dir = np.cross(row_dir, col_dir)
-    direction = np.concatenate([row_dir, col_dir, slice_dir])
-
-    # Create numpy volume
-    volume = np.stack([s.pixel_array for s in slices], axis=-1)  # shape: (rows, cols, slices)
-
-    # Convert to float32 for proper intensity scaling
-    volume = volume.astype(np.int16)
-
-    # Apply rescale intercept/slope
-    intercept = slices[0].RescaleIntercept
-    slope = slices[0].RescaleSlope
-    volume = volume * slope + intercept
-
-    # Convert to sitk.Image
-    sitk_img = sitk.GetImageFromArray(np.transpose(volume, (2, 0, 1)))  # Transpose to (z, y, x)
-    sitk_img.SetSpacing(spacing)
-    sitk_img.SetOrigin(origin)
-    sitk_img.SetDirection(direction)
-
-    return sitk_img, slices[0]
-
-def fetch_plan_data(plan_path: str) -> str:
+def fetch_plan_data(plan_path: str) -> dict[str, tuple[list[Beam], int]]:
     """
-    Parse an RTPLAN into per-beam control-point Beam objects.
-
-    For each MLCX control point a Beam is built: leaf_positions [N, 2] from the
-    split LeafJawPositions (left, right), jaw_positions [2] from the ASYMY jaw,
-    a scalar incremental mu (difference of cumulative meterset weights), gantry
-    and collimator angles in radians, plus isocenter (z, y, x) and SID/SSD.
+    Parse an RTPLAN into per-beam control-point Beam objects (see ``plan_to_beams``).
 
     Args:
         plan_path (str): Path to the RTPLAN DICOM file.
@@ -121,71 +192,23 @@ def fetch_plan_data(plan_path: str) -> str:
             "{SOPInstanceUID}_{BeamNumber}", each value is the list of per
             control-point Beam objects and the planned number of fractions.
     """
-    ds = pydicom.dcmread(plan_path)
-    data = dict()
-    beam_metersets = dict()
-    
-    for ref_seq in ds.FractionGroupSequence[0].ReferencedBeamSequence:
-        if hasattr(ref_seq, "BeamMeterset"):
-            beam_metersets[str(ref_seq.ReferencedBeamNumber)] = ref_seq.BeamMeterset
-            number_of_fractions = int(ds.FractionGroupSequence[0].NumberOfFractionsPlanned)
-            
-    parameters = dict()
-    for beam in ds.BeamSequence:
-        beam_data = []
-        bld_angle = 0.0
-        old_mu_value = 0.0
-        iso_center = None
-        for cps in beam.ControlPointSequence:
-            if "BeamLimitingDevicePositionSequence" in cps:
-                asymy_seqs = [seq for seq in cps.BeamLimitingDevicePositionSequence if seq.RTBeamLimitingDeviceType == "ASYMY"]
-                if (len(asymy_seqs) > 0):
-                    jaw_positions = np.stack([float(asymy_seqs[0].LeafJawPositions[0]), 
-                                              float(asymy_seqs[0].LeafJawPositions[1])], 0)
-                    
-                for sequence in cps.BeamLimitingDevicePositionSequence:
-                    if sequence.RTBeamLimitingDeviceType == "MLCX":
-                        beam_meterset = beam_metersets[str(beam.BeamNumber)]
-                        if hasattr(cps, "BeamLimitingDeviceAngle"):
-                            bld_angle = float(cps.BeamLimitingDeviceAngle)
-                        if hasattr(cps, "CumulativeMetersetWeight"):
-                            if (len(beam.ControlPointSequence) == 2):
-                                mu_value = beam_meterset
-                            else:
-                                mu_value = beam_meterset * cps.CumulativeMetersetWeight
-                        if hasattr(cps, "IsocenterPosition"):
-                            if iso_center is None:
-                                iso_center = (float(cps.IsocenterPosition[2]), float(cps.IsocenterPosition[1]), float(cps.IsocenterPosition[0]))
-                        beam_data.append(Beam(gantry_angle=math.radians(cps.GantryAngle), 
-                            collimator_angle=math.radians(bld_angle), 
-                            ssd=cps.SourceToSurfaceDistance,
-                            mu=torch.from_numpy(np.array(mu_value - old_mu_value)),
-                            leaf_positions=torch.from_numpy(np.stack(
-                                [np.array(sequence.LeafJawPositions[:int(len(sequence.LeafJawPositions) / 2)]), 
-                                 sequence.LeafJawPositions[int(len(sequence.LeafJawPositions) / 2):]], 1)),
-                            jaw_positions=torch.from_numpy(jaw_positions),
-                            field_size=(400, 400),
-                            sid=float(beam.SourceAxisDistance),
-                            iso_center=iso_center
-                        ))
-                        old_mu_value = mu_value
-        
-        if len(beam_data) > 0:
-            parameters[f"{ds.SOPInstanceUID}_{beam.BeamNumber}"] = (beam_data, number_of_fractions)
+    plan = Plan()
+    plan.data_path = Path(plan_path)
+    plan.source_format = "dicom"
+    plan._load_dicom_file(pydicom.dcmread(plan_path))
+    return plan_to_beams(plan)
 
-    return parameters
 
-def load_structures(ct_series, ct_folder_path, struct_path, struct_names: List[str] | None = None):
+def load_structures(ct_series, ct_folder_path, struct_path, struct_names: list[str] | None = None):
     """
-    Load RTSTRUCT ROIs as SimpleITK masks resampled onto the CT grid.
+    Load RTSTRUCT ROIs as SimpleITK masks on the CT grid.
 
-    Requested names are matched against available ROI names by substring, then
-    by the ROI_SYNONYM_CONFIG synonym table; unmatched names are skipped.
+    Requested names are matched against available ROI names by ``match_structure_names``.
 
     Args:
         ct_series (sitk.Image): Reference CT volume (z, y, x) for origin,
             direction and spacing.
-        ct_folder_path (str): Folder of CT DICOM files (for RTStructBuilder).
+        ct_folder_path (str): Folder of the CT series the RTSTRUCT references.
         struct_path (str | None): Path to the RTSTRUCT file; None returns {}.
         struct_names (List[str] | None): Requested structure names; None loads all.
 
@@ -193,68 +216,23 @@ def load_structures(ct_series, ct_folder_path, struct_path, struct_names: List[s
         dict[str, sitk.Image]: Mask images keyed by requested name, each (z, y, x)
             on the CT grid.
     """
-    masks = dict()
     if struct_path is None:
-        return masks
-    
-    rtstruct = RTStructBuilder.create_from(
-        dicom_series_path=ct_folder_path, 
-        rt_struct_path=struct_path
-    )
-    
-    # Available ROI names are those present in the RTSTRUCT
-    available_names = rtstruct.get_roi_names()
-    available_names = [name for name in available_names]
+        return {}
 
-    if struct_names is None:
-        # If no specific structure name set is provided, take all available names
-        matched_names = available_names
-    else:
-        # If specific structure names are provided, try to match them with available names using synonyms
-        matched_names = {}
-        for name in struct_names:
-            # If name pattern is present directly, take that
-            temp_names = []
-            for available_name in available_names:
-                if name.lower() in available_name.lower():
-                    temp_names.append(available_name)
-            if len(temp_names) == 1:
-                matched_names[name] = temp_names[0]
-                continue
-            elif len(temp_names) > 1:
-                print(f"Warning: Multiple matches found for '{name}' in RTSTRUCT: {temp_names}. Using the first match.")
-                matched_names[name] = temp_names[0]
-                continue
-            # If len(temp_names) == 0, try to find synonyms
+    rtstruct = RTSTRUCTBuilder.create_from(dicom_series_path=str(ct_folder_path), rt_struct_path=str(struct_path))
+    matched_names = match_structure_names(struct_names, rtstruct.get_roi_names())
 
-            found = False
-            for canonical_name, synonyms in ROI_SYNONYM_CONFIG.items():
-                # Check if there are synonyms for this requested structure
-                if name.lower() == canonical_name.lower():
-                    for synonym in synonyms:
-                        if synonym.lower() in available_names:
-                            matched_names[name] = synonym
-                            found = True
-                            break
-                if found:
-                    break
-            if not found:
-                print(f"Warning: Structure '{name}' not found in RTSTRUCT and no suitable synonym found. Skipping.")
-
-    masks = dict()
+    masks = {}
     for req_name, matched_name in matched_names.items():
-        mask_np = rtstruct.get_roi_mask_by_name(matched_name)
-        mask = sitk.GetImageFromArray(np.transpose(mask_np.astype(np.float32), (2, 0, 1)))
-        mask.SetOrigin(ct_series.GetOrigin())
-        mask.SetDirection(ct_series.GetDirection())
-        mask.SetSpacing(ct_series.GetSpacing())
+        mask = sitk.GetImageFromArray(np.transpose(rtstruct.get_roi_mask_by_name(matched_name).astype(np.float32), (2, 1, 0)))
+        mask.CopyInformation(ct_series)
         masks[req_name] = mask
-        
     return masks
+
 
 def load_dose(path):
     """
-    Load an RTDOSE file and apply its DoseGridScaling.
+    Load an RTDOSE file (in Gy, PLAN or BEAM summation) with DoseGridScaling applied.
 
     Args:
         path (str | Path): Path to the RTDOSE DICOM file.
@@ -264,23 +242,19 @@ def load_dose(path):
             built from the referenced RTPLAN SOPInstanceUID (suffixed with the
             referenced beam number when available).
     """
-    # Load with pydicom for DoseGridScaling
     dataset = pydicom.dcmread(path)
-    scaling = float(dataset.DoseGridScaling)
+    dose = Dose()
+    dose.data_path = Path(path)
+    dose.source_format = "dicom"
+    dose._load_dicom_files([dataset])
 
-    # Load SimpleITK image
-    reader = sitk.ImageFileReader()
-    reader.SetFileName(str(path))
-    dose = reader.Execute()
-    dose = sitk.Cast(dose, sitk.sitkFloat32) * scaling
-
-    # Beam name
     beam_name = dataset.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID
     beam_number = safe_get_beam_number(dataset)
     if beam_number is not None:
         beam_name = f"{beam_name}_{beam_number}"
 
-    return dose, beam_name
+    return dose_to_sitk(dose, next(iter(dose.dose_distributions))), beam_name
+
 
 def safe_get_beam_number(ds):
     """

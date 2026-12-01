@@ -27,6 +27,9 @@ class Patient:
         structures (dict[str, torch.Tensor]): Binary masks keyed by name, each [D, H, W].
         dose (torch.Tensor | None): Dose grid [D, H, W].
         number_of_fractions (int): Number of treatment fractions.
+        origin (tuple[float, float, float] | None): Patient-coordinate position (z, y, x) in mm
+            of the centre of voxel [0, 0, 0], when the grid came from a scan. Needed to write
+            volumes back to DICOM/NIfTI.
     """
 
     _ct_tensor: torch.Tensor | None = None
@@ -35,6 +38,7 @@ class Patient:
     structures: Optional[dict[str, torch.Tensor]] = field(default_factory=dict)
     dose: Optional[torch.Tensor] = None
     number_of_fractions: int = 1
+    origin: tuple[float, float, float] | None = None
 
     def __init__(self, 
                  ct_tensor=None, 
@@ -42,7 +46,8 @@ class Patient:
                  structures: Optional[dict[str, torch.Tensor | np.ndarray]] = None,
                  dose: torch.Tensor = None, 
                  resolution=None,
-                 number_of_fractions: int = 1) -> 'Patient':
+                 number_of_fractions: int = 1,
+                 origin: tuple[float, float, float] | None = None) -> 'Patient':
         """
         Initialize a Patient.
 
@@ -55,8 +60,11 @@ class Patient:
             dose (torch.Tensor): Dose grid [D, H, W].
             resolution (tuple[float, float, float]): Voxel spacing (z, y, x) in mm.
             number_of_fractions (int): Number of treatment fractions.
+            origin (tuple[float, float, float] | None): Position (z, y, x) in mm of the centre
+                of voxel [0, 0, 0] in patient coordinates.
         """
         self.resolution = resolution
+        self.origin = origin
         self._ct_tensor = ct_tensor if ct_tensor is not None else None
         self._attenuation_tensor = attenuation_tensor if attenuation_tensor is not None else None
         self.dose = dose if dose is not None else None
@@ -124,7 +132,8 @@ class Patient:
             structures={k: v.to(target) > 0 for k, v in self.structures.items()} if self.structures else {},
             dose=self.dose.to(target) if self.dose is not None else None,
             resolution=self.resolution,
-            number_of_fractions=self.number_of_fractions
+            number_of_fractions=self.number_of_fractions,
+            origin=self.origin,
         )
     
     @property
