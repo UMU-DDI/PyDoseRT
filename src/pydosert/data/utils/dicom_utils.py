@@ -249,9 +249,10 @@ def load_dose(path):
     dose._load_dicom_files([dataset])
 
     beam_name = dataset.ReferencedRTPlanSequence[0].ReferencedSOPInstanceUID
-    beam_number = safe_get_beam_number(dataset)
-    if beam_number is not None:
-        beam_name = f"{beam_name}_{beam_number}"
+    if getattr(dataset, "DoseSummationType", None) == "BEAM":
+        beam_number = safe_get_beam_number(dataset)
+        if beam_number is not None:
+            beam_name = f"{beam_name}_{beam_number}"
 
     return dose_to_sitk(dose, next(iter(dose.dose_distributions))), beam_name
 

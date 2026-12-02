@@ -212,9 +212,11 @@ def load_dicom(
         dose, plan_ref = load_dose(path)
         doses[plan_ref] = dose
 
-    if isinstance(plan_path, (list, tuple)):
-        plan_path = plan_path[0]
-    plans = fetch_plan_data(plan_path) if plan_path is not None else {}
+    if isinstance(plan_path, (str, Path)):
+        plan_path = [plan_path]
+    plans = {}
+    for path in plan_path or []:
+        plans.update(fetch_plan_data(path))
 
     return _build_patient(ct_series, structures, doses, plans, use_delivery=use_delivery, new_spacing=new_spacing,
                           crop_volume=crop_volume, pad_to_cylinder=pad_to_cylinder, device=device, dtype=dtype)
@@ -291,6 +293,31 @@ def load_case(
                           crop_volume=crop_volume, pad_to_cylinder=pad_to_cylinder, device=device, dtype=dtype)
 
 
+def _select_doses(doses: dict, matched_plan_keys: set[str]) -> dict:
+    """Pick the RTDOSE objects that belong to the selected plan and sum without double counting.
+
+    Keys are ``<plan_uid>`` (PLAN summation) or ``<plan_uid>_<beam_number>`` (BEAM).
+    Doses of other plans are dropped. When a plan has both a plan-level dose and
+    beam-level doses, only the plan-level one is kept (it already holds every beam).
+    Without any match, the first dose is used, as before multi-arc support.
+
+    Args:
+        doses: Loaded RTDOSE images keyed as above.
+        matched_plan_keys: Beam keys ``<plan_uid>_<beam_number>`` of the selected plan.
+
+    Returns:
+        dict: The subset of ``doses`` to sum.
+    """
+    if not matched_plan_keys:
+        return dict(list(doses.items())[:1])
+    plan_uids = {k.rsplit("_", 1)[0] for k in matched_plan_keys}
+    selected = {k: v for k, v in doses.items() if k in plan_uids or k in matched_plan_keys}
+    return {
+        k: v for k, v in selected.items()
+        if k in plan_uids or k.rsplit("_", 1)[0] not in selected
+    }
+
+
 def _build_patient(
     ct_series: sitk.Image,
     structures: dict[str, sitk.Image],
@@ -305,8 +332,17 @@ def _build_patient(
 ) -> tuple['Patient', list['BeamSequence']]:
     """Resample loaded volumes onto one grid and build the Patient and per-beam BeamSequences."""
     new_spacing_sitk = (new_spacing[2], new_spacing[1], new_spacing[0])  # sitk uses (x,y,z)
-    dose_ref, dose = next(iter(doses.items()), (None, None))
-    num_fractions = next(iter(plans.values()))[1] if plans else 1
+    matched_dose_keys = {
+        key for key in plans
+        if key in doses or key.rsplit("_", 1)[0] in doses
+    }
+    selected_plans = (
+        {k: v for k, v in plans.items() if k in matched_dose_keys}
+        if matched_dose_keys
+        else plans
+    )
+    selected_doses = _select_doses(doses, matched_dose_keys)
+    num_fractions = next(iter(selected_plans.values()))[1] if selected_plans else 1
     ct_resampled = resample_image_to_spacing(
         ct_series,
         new_spacing=new_spacing_sitk,
@@ -333,17 +369,19 @@ def _build_patient(
 
     # 3. Resample dose to CT grid (linear interpolation)
     dose_tensor = None
-    if dose is not None:
-        dose_resampled = sitk.Resample(
-            dose,
-            ct_resampled,              # reference image
-            sitk.Transform(),
-            sitk.sitkLinear,
-            0.0,
-            dose.GetPixelID(),
-        )
-        dose_array = sitk.GetArrayFromImage(dose_resampled) / float(num_fractions)
-        dose_tensor = torch.from_numpy(dose_array)
+    if selected_doses:
+        dose_arrays = []
+        for dose in selected_doses.values():
+            dose_resampled = sitk.Resample(
+                dose,
+                ct_resampled,              # reference image
+                sitk.Transform(),
+                sitk.sitkLinear,
+                0.0,
+                dose.GetPixelID(),
+            )
+            dose_arrays.append(sitk.GetArrayFromImage(dose_resampled) / float(num_fractions))
+        dose_tensor = torch.from_numpy(sum(dose_arrays))
 
     # 4. Convert CT to torch
     ct_array = sitk.GetArrayFromImage(ct_resampled)  # (z, y, x)
@@ -371,11 +409,8 @@ def _build_patient(
 
     # Create BeamSequence from raw control points
     beam_sequences = []
-    for key, (seq, _) in plans.items():
+    for key, (seq, _) in selected_plans.items():
         beam_sequence = BeamSequence.from_beams(seq).to(device).to(dtype)
-
-        if dose_ref in plans and dose_ref != key:
-            continue
 
         beam_sequence = replace(
             beam_sequence,
