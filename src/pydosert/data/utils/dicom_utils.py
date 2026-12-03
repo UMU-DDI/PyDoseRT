@@ -124,7 +124,8 @@ def match_structure_names(requested: list[str] | None, available: list[str]) -> 
     """
     Map requested structure names to available ROI names.
 
-    A requested name matches an available name containing it (case-insensitive), then a
+    A requested name matches the available name equal to it (case-insensitive), then the
+    first one containing it (so "Rectum" is never "Rectum_W" if both exist), then a
     synonym from ROI_SYNONYM_CONFIG; unmatched names are skipped with a warning. None
     requests every available ROI under its own name.
     """
@@ -134,6 +135,9 @@ def match_structure_names(requested: list[str] | None, available: list[str]) -> 
     by_lower = {name.lower(): name for name in available}
     matched_names = {}
     for name in requested:
+        if name.lower() in by_lower:
+            matched_names[name] = by_lower[name.lower()]
+            continue
         candidates = [a for a in available if name.lower() in a.lower()]
         if len(candidates) > 1:
             print(f"Warning: Multiple matches found for '{name}' in RTSTRUCT: {candidates}. Using the first match.")

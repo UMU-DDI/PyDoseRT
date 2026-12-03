@@ -155,6 +155,8 @@ def test_match_structure_names():
         "Bladder": "Blase",       # synonym, matched case-insensitively
         "ptv": "PTV_Prostata",    # substring, first match
     }
+    # an exact name wins over an earlier ROI that only contains it
+    assert match_structure_names(["Rectum"], ["Rectum_W", "Rectum"]) == {"Rectum": "Rectum"}
 
 
 def test_fetch_plan_data_arc(plan_path):
