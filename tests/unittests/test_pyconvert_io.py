@@ -1,5 +1,6 @@
 """Loading and writing through pyconvert, on synthetic data (no DICOM cohort needed)."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -251,3 +252,20 @@ def test_padding_keeps_isocentre_in_place(patient):
     before = np.add(patient.origin, seq.iso_center)
     after = np.add(padded.origin, padded_seq.iso_center)
     np.testing.assert_allclose(after, before)
+
+
+def test_plan_json_loads_every_beam(plan_path, tmp_path):
+    """A plan JSON without BeamNumber (as in the converted cohorts) still loads every beam."""
+    (plan,) = Plan.from_dicom(plan_path.parent)
+    plan.save_json(tmp_path / "json")
+    plan_dict = json.loads((tmp_path / "json" / "plan.json").read_text())
+    for beam in plan_dict["BeamSequence"]:
+        beam.pop("BeamNumber", None)
+    from_json = Plan.from_json(plan_dict=plan_dict)
+    assert all(b.beam_info.get("BeamNumber") is None for b in from_json.beam_sequence)
+    plans = plan_to_beams(from_json)
+    assert len(plans) == 2
+    seqs = sorted((BeamSequence.from_beams(beams) for beams, _ in plans.values()), key=len)
+    assert [len(s) for s in seqs] == [2, 3]
+    np.testing.assert_allclose(seqs[0].mus.numpy(), [0.0, METERSET])
+    np.testing.assert_allclose(seqs[1].mus.numpy(), [0.0, 0.25 * METERSET, 0.75 * METERSET])

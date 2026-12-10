@@ -28,6 +28,7 @@ This changelog was introduced after releasing version 1.3.0.
 - ROI synonyms (e.g. `Bladder` -> `Blase`) only matched all-lowercase ROI names.
 - A two-control-point (static) beam put its whole meterset on the first control point, so `to_delivery()` gave it 0 MU. Its MU now sits on the second control point, as for every other beam. Device positions omitted at a control point (step-and-shoot) are inherited from the previous one, metersets are matched to beams by number, and cumulative meterset weights are normalised by `FinalCumulativeMetersetWeight`.
 - CT slices are rescaled with their own slope and intercept, and pixel spacing is read as (row, column).
+- `load_case` on a pyconvert plan JSON without `BeamNumber` (as in the converted NIfTI cohorts) kept only the last beam: `plan_to_beams` keyed every beam `{uid}_None`, so each arc overwrote the one before. Such beams are now keyed by their 1-based position; on Umeå two-arc cases `load_case` now gives both arcs, identical to `load_dicom` (leaves, jaws, X jaws, MU, gantry angles, isocentre). The DICOM path is unchanged.
 
 ### Note
 - Known, not changed here: with jaws given, `FluenceMapLayer` estimates both field sizes for the output factors (and the Sc model) from the Y-jaw mask alone, which spans the whole 400 mm along leaf travel, so the output-factor table always sees 400 x 400 mm. With X jaws the field size along leaf travel can be taken from them; fixing the estimate changes the dose of existing configs and is left for a separate change.

@@ -87,13 +87,14 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
     control point keeps its previous position (pyconvert).
 
     Returns:
-        dict[str, tuple[list[Beam], int]]: Keyed by "{SOPInstanceUID}_{BeamNumber}", each value
+        dict[str, tuple[list[Beam], int]]: Keyed by "{SOPInstanceUID}_{BeamNumber}" (the beam's
+            1-based position when it has no BeamNumber, as in pyconvert's plan JSON), each value
             is the list of per control-point Beam objects and the planned number of fractions.
     """
     fractions = plan.plan_info.get("Fractions")
     number_of_fractions = int(fractions) if fractions is not None else 1
     parameters = {}
-    for plan_beam in plan.beam_sequence:
+    for index, plan_beam in enumerate(plan.beam_sequence):
         info = plan_beam.beam_info
         meterset = float(plan_beam.beam_meterset)
         iso_x, iso_y, iso_z = (float(v) for v in plan_beam.isocenter)
@@ -120,7 +121,9 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
             ))
             old_mu_value = mu_value
         if beam_data:
-            parameters[f"{plan.uid_set.sop_instance_uid}_{info['BeamNumber']}"] = (beam_data, number_of_fractions)
+            # pyconvert's plan JSON carries no BeamNumber: key those beams by their position instead
+            number = info["BeamNumber"] if info.get("BeamNumber") is not None else index + 1
+            parameters[f"{plan.uid_set.sop_instance_uid}_{number}"] = (beam_data, number_of_fractions)
     return parameters
 
 
