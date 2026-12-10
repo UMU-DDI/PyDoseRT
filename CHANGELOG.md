@@ -15,8 +15,10 @@ This changelog was introduced after releasing version 1.3.0.
 - `Patient.origin`: the patient-coordinate position (z, y, x) of voxel [0, 0, 0], set by `load_dicom`/`load_case` and moved by `pad_to_cylinder`. Exports need it; the engine does not use it.
 - `dicom_utils.match_structure_names`, `plan_to_beams`, `ct_to_sitk`, `dose_to_sitk` and `image_to_sitk`, shared by the DICOM and `Case` paths.
 - The PyDoseRT logo, in `assets/logo`.
+- X jaws, the jaw pair along leaf travel (DICOM `ASYMX`, or `X` on some Elekta plans): `BeamSequence.x_jaw_positions` `[CP, 2]` (and `Beam.x_jaw_positions` `[2]`), (lower, upper) in mm at the isocentre in the MLC frame, turning with the collimator like the rest of the fluence. With them the `FluenceMapLayer` blocks the fluence outside their opening as it does outside the Y jaws (no transmission, the edge blurred by the source penumbra along leaf travel), so closed leaf pairs leak `mlc_transmission` only inside the X-jaw opening instead of along the whole leaf bank. `to_delivery()` averages two consecutive control points as for the other jaws, and `DoseEngine.forward` / `compute_dose` take them as an optional `x_jaw_positions`. The default is None everywhere, which leaves the dose bit-identical to before; X jaws opened beyond the field give the same dose bit for bit too.
 
 ### Changed
+- `load_dicom`, `load_case` and `dicom_utils.plan_to_beams` read each control point's X jaws (`ASYMX`, else `X`; inherited from the previous control point when omitted) into `x_jaw_positions`, None for a beam without them. A loaded plan whose X jaws sit inside the field (e.g. Umeå prostate arcs, X jaws about 82 mm) therefore gets less closed-leaf leakage, and a lower low dose, than before; `dataclasses.replace(beams, x_jaw_positions=None)` gives the old dose. Machine configs commissioned or fitted without X jaws (a fitted `mlc_transmission` in particular) may need refitting.
 - `rt-utils` is no longer a dependency (pyconvert carries its own RTSTRUCT reader); `pydicom` now requires 3.0 or newer, as pyconvert does.
 - RTDOSE files must be in Gy and of `DoseSummationType` PLAN or BEAM, and CT series and dose grids must be axial with uniform slice spacing; pyconvert refuses anything else with an error naming the file instead of loading it wrongly. A CT folder holding several series uses the one with the most slices.
 
@@ -26,6 +28,9 @@ This changelog was introduced after releasing version 1.3.0.
 - ROI synonyms (e.g. `Bladder` -> `Blase`) only matched all-lowercase ROI names.
 - A two-control-point (static) beam put its whole meterset on the first control point, so `to_delivery()` gave it 0 MU. Its MU now sits on the second control point, as for every other beam. Device positions omitted at a control point (step-and-shoot) are inherited from the previous one, metersets are matched to beams by number, and cumulative meterset weights are normalised by `FinalCumulativeMetersetWeight`.
 - CT slices are rescaled with their own slope and intercept, and pixel spacing is read as (row, column).
+
+### Note
+- Known, not changed here: with jaws given, `FluenceMapLayer` estimates both field sizes for the output factors (and the Sc model) from the Y-jaw mask alone, which spans the whole 400 mm along leaf travel, so the output-factor table always sees 400 x 400 mm. With X jaws the field size along leaf travel can be taken from them; fixing the estimate changes the dose of existing configs and is left for a separate change.
 
 ## [1.5.0]
 
