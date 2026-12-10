@@ -2,6 +2,20 @@ import torch
 import math
 import torch.nn.functional as F
 
+
+def geometry_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Dtype for angles, sampling grids and coordinates: never below float32.
+
+    Half-precision engines keep their dose and fluence tensors in half precision,
+    but geometry must not be: in float16 a 270 deg gantry angle rounds to 269.92 deg,
+    and normalised grid coordinates near 1 round by ~0.1 pixel of a 400-pixel map.
+    The grids are small next to the dose volumes (the largest, FluenceVolumeLayer's
+    [D, W, H, 2], is ~170 MB in float32 on a 320x256x256 grid), and ``grid_sample``
+    runs in float32 under autocast anyway. float64 stays float64.
+    """
+    return torch.promote_types(dtype, torch.float32)
+
+
 def get_radiological_depth_indices(input_shape, angles_rad, dtype, iso_center=None, resolution=None):
     """
     Generate sampling coordinates for radiological depth calculation using ray tracing.
@@ -13,7 +27,8 @@ def get_radiological_depth_indices(input_shape, angles_rad, dtype, iso_center=No
         input_shape (tuple): (H, D, W) - shape of CT volume in voxels.
         angles_rad (Sequence[float] | torch.Tensor): G rotation angles in radians,
             iterated over to produce one ray per angle.
-        dtype (type): torch dtype for the output coordinates.
+        dtype (type): torch dtype for the output coordinates, promoted to at least
+            float32 (see ``geometry_dtype``).
         iso_center (Optional[tuple]): (h, d, w) isocentre in mm, in the same axis
             order as the (H, D, W) volume, measured from the centre of voxel 0.
             Defaults to the volume centre when None. See
@@ -27,6 +42,7 @@ def get_radiological_depth_indices(input_shape, angles_rad, dtype, iso_center=No
             Each ray has exactly D points.
     """
     H, D, W = input_shape
+    dtype = geometry_dtype(dtype)  # fp16 voxel indices above 128 step in 0.125 voxel
 
     # Calculate center in voxel coordinates
     if iso_center is not None and resolution is not None:
@@ -93,12 +109,14 @@ def rotate_2d_images(images, angles_rad, device, dtype):
             (one per control point), shape [G] or [B, G]; a 2D tensor is flattened
             and the per-beam angles are repeated B times to match B*G images.
         device: torch device for the computation.
-        dtype: torch dtype for the computation.
+        dtype: torch dtype for the computation, promoted to at least float32
+            (see ``geometry_dtype``).
 
     Returns:
-        torch.Tensor: Rotated images of shape [B*G, H, W].
+        torch.Tensor: Rotated images of shape [B*G, H, W], in the promoted dtype.
     """
     BG, H, W = images.shape
+    dtype = geometry_dtype(dtype)
 
     # Convert angles to tensor if needed
     if not isinstance(angles_rad, torch.Tensor):
@@ -132,7 +150,8 @@ def rotate_2d_images(images, angles_rad, device, dtype):
     grid = F.affine_grid(mats, size=(BG, 1, H, W), align_corners=False)  # [BG, H, W, 2]
 
     # Rotate images
-    images_4d = images.unsqueeze(1)  # [BG, 1, H, W]
+    # sampled at the grid's (>= float32) precision, as autocast would anyway
+    images_4d = images.unsqueeze(1).to(grid.dtype)  # [BG, 1, H, W]
     rotated = F.grid_sample(images_4d, grid, mode='bilinear', padding_mode='zeros', align_corners=False)
     rotated = rotated.squeeze(1)  # [BG, H, W]
 
@@ -147,7 +166,8 @@ def build_rotation_grids(input_shape, angles_rad, device, dtype, iso_center=None
             D, W are used to build the grid; B and H are broadcast by the caller.
         angles_rad (torch.Tensor): G rotation angles in radians, shape [G].
         device: torch device for the output grid.
-        dtype: torch dtype for the output grid.
+        dtype: torch dtype for the output grid, promoted to at least float32
+            (see ``geometry_dtype``).
         iso_center: (h, d, w) isocentre in mm, in the same axis order as the
             (H, D, W) volume, measured from the centre of voxel 0. Rotation is
             centred at the volume centre when None. See
@@ -160,6 +180,7 @@ def build_rotation_grids(input_shape, angles_rad, device, dtype, iso_center=None
             the leading and H dimensions and reshapes to [B*G*H, D, W, 2].
     """
     B, G, D, H, W = input_shape
+    dtype = geometry_dtype(dtype)
     a = angles_rad.to(device=device, dtype=dtype)
 
     cos_a = torch.cos(a)

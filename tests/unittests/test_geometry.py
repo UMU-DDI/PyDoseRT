@@ -326,3 +326,43 @@ class TestRotations:
             rotated = rotate_2d_images(images, angles_rad, default_device, dtype)
 
             assert rotated.dtype == dtype, f"Expected dtype {dtype}, got {rotated.dtype}"
+
+class TestGeometryDtype:
+    """Angles and sampling grids never drop below float32, whatever the dose dtype."""
+
+    def test_geometry_dtype_promotes_half_and_keeps_double(self):
+        from pydosert.geometry.rotations import geometry_dtype
+        assert geometry_dtype(torch.float16) == torch.float32
+        assert geometry_dtype(torch.bfloat16) == torch.float32
+        assert geometry_dtype(torch.float32) == torch.float32
+        assert geometry_dtype(torch.float64) == torch.float64
+
+    def test_half_precision_sequence_keeps_float32_angles(self):
+        from pydosert.data import BeamSequence
+        seq = BeamSequence.create(gantry_angles_deg=[270.0, 345.0], number_of_leaf_pairs=4,
+                                  field_size=(20, 20), iso_center=(0.0, 0.0, 0.0),
+                                  collimator_angles_deg=[15.0, 345.0], dtype=torch.float16,
+                                  device="cpu")
+        assert seq.leaf_positions.dtype == torch.float16
+        for s in (seq, seq.to(torch.bfloat16)):
+            assert s.gantry_angles.dtype == torch.float32
+            assert s.collimator_angles.dtype == torch.float32
+            assert torch.rad2deg(s.gantry_angles[0]).item() == pytest.approx(270.0, abs=1e-4)
+
+    def test_rotation_grids_stay_float32_for_half_inputs(self):
+        from pydosert.geometry.rotations import build_rotation_grids
+        angles = torch.tensor([math.radians(270.0)])
+        g16 = build_rotation_grids((1, 1, 32, 8, 32), angles, "cpu", torch.float16)
+        g32 = build_rotation_grids((1, 1, 32, 8, 32), angles, "cpu", torch.float32)
+        assert g16.dtype == torch.float32
+        torch.testing.assert_close(g16, g32, rtol=0, atol=0)
+
+    def test_rotate_2d_images_half_input_matches_float32(self):
+        """The half image is sampled on the float32 grid: only the image rounding remains."""
+        torch.manual_seed(0)
+        img = torch.rand(2, 40, 40)
+        angles = torch.tensor([math.radians(345.0), math.radians(15.0)])
+        ref = rotate_2d_images(img, angles, "cpu", torch.float32)
+        half = rotate_2d_images(img.half(), angles, "cpu", torch.float16)
+        assert half.dtype == torch.float32
+        assert float((half - ref).abs().max()) < 1e-3
