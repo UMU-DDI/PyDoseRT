@@ -106,12 +106,25 @@ def test_float16_tracks_float32_inside_the_patient(engine_cls, default_device):
 def test_float16_tracks_float32_in_air_next_to_the_patient(engine_cls, default_device):
     """Air voxels next to the skin (excluded from gamma/DVH but in any whole-grid loss).
 
-    Measured max error, % of max dose: DoseEngine 0.13; PencilDepthEngine 0.65 (6.9
-    before float32 geometry and the tissue-gated electron contamination). The remainder
-    is out-of-field air pencils that use the central-axis kernel and switch with the
-    in-field threshold under float16 fluence rounding.
+    Measured max error, % of max dose: DoseEngine 0.13; PencilDepthEngine 0.09 (6.9
+    before float32 geometry, tissue-gated electron contamination, and excluding shallow
+    out-of-field pencils from the central-axis kernel).
     """
     if default_device.type != "cuda":
         pytest.skip("float16 engines are a GPU configuration")
     inside, (d32, _, _), (d16, _, _) = _half_vs_float32(engine_cls, default_device)
-    assert float((d16 - d32)[0][~inside].abs().max() / d32.abs().max()) < 1e-2
+    assert float((d16 - d32)[0][~inside].abs().max() / d32.abs().max()) < 3e-3
+
+
+def test_shallow_pencils_take_neither_kernel(default_device):
+    """A pencil shallower than depth_threshold_mm is excluded from the central-axis
+    remainder as well as from the in-field branch (whose depth kernel is zero there),
+    so it deposits nothing whichever side of the in-field threshold it falls."""
+    engine = _engine(PencilDepthEngine, default_device)
+    thr = engine.depth_threshold_mm
+    depths = torch.tensor([[[[0.0, 0.5 * thr, thr, 3.0 * thr]]]], device=default_device)
+    in_field = torch.tensor([[[[[True], [False], [False], [False]]]]], device=default_device)
+    excluded = engine._remainder_excluded(in_field, depths)
+    assert excluded.reshape(-1).tolist() == [True, True, False, False]
+    engine.depth_threshold_mm = 0.0
+    assert engine._remainder_excluded(in_field, depths) is in_field
