@@ -308,6 +308,7 @@ class DoseEngine(PhotonBaseEngine):
         number_of_beams: int,
         return_intermediates: bool = False,
         fluence_maps: torch.Tensor | None = None,
+        x_jaw_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Run the pencil-beam pipeline for a (possibly partial) set of beams.
@@ -330,6 +331,8 @@ class DoseEngine(PhotonBaseEngine):
             return_intermediates (bool): If True, also return intermediate tensors.
             fluence_maps (torch.Tensor | None): Pre-computed fluence maps [B, G, H, W]
                 or [B*G, H, W]; skips the FluenceMapLayer when given.
+            x_jaw_positions (torch.Tensor | None): Jaw positions along leaf travel [B, G, 2],
+                or None.
 
         Returns:
             torch.Tensor: Dose tensor [B, D, H, W] summed over the given beams. If
@@ -362,7 +365,7 @@ class DoseEngine(PhotonBaseEngine):
                     B = fluence_maps.shape[0] // G
                     batched_fluence_maps = fluence_maps
             else:
-                batched_fluence_maps = self.fluence_map_layer(leaf_positions, jaw_positions)
+                batched_fluence_maps = self.fluence_map_layer(leaf_positions, jaw_positions, x_jaw_positions)
                 B = leaf_positions.shape[0]
 
             # Apply collimator rotation (beam limiting device angle)

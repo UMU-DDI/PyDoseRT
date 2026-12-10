@@ -180,3 +180,61 @@ def test_fluence_map_leaves_gradients_opening(fluence_map_layer, default_machine
     grad_min, _, _ = np.array([float(x) for x in monitor.summary().split('(')[-1].split(')')[0].split(',')])
 
     assert grad_min < 0.0, "Gradients don't open fluence map"
+
+
+def _closed_leaves_and_jaws(machine_config, field_size, device, dtype, gap_mm=0.0):
+    """One beam: every leaf pair closed to `gap_mm` at the centre, jaws across the rows wide open."""
+    shapes = get_shapes(machine_config, number_of_beams=1, field_size=field_size)
+    y_mlc = torch.zeros(shapes["MLCs"], dtype=dtype, device=device)
+    y_mlc[..., 0] = -gap_mm / 2
+    y_mlc[..., 1] = gap_mm / 2
+    y_jaws = torch.zeros(shapes["jaws"], dtype=dtype, device=device)
+    y_jaws[..., 0] = -field_size[0] / 2
+    y_jaws[..., 1] = field_size[0] / 2
+    return y_mlc, y_jaws
+
+
+@pytest.mark.parametrize("penumbra_fwhm", [None, [3.0, 5.0]])
+def test_x_jaws_none_or_wide_open_change_nothing(default_field_size, default_device, default_dtype, penumbra_fwhm):
+    """x_jaw_positions=None is the old call, and X jaws beyond the field give the same map bit for bit."""
+    config = MachineConfig(preset="test", head_scatter_amplitude=None, head_scatter_sigma=None,
+                           penumbra_fwhm=penumbra_fwhm, profile_corrections=None, mlc_transmission=0.02)
+    layer = FluenceMapLayer(config, field_size=default_field_size, device=default_device, dtype=default_dtype)
+    y_mlc, y_jaws = _closed_leaves_and_jaws(config, default_field_size, default_device, default_dtype, gap_mm=60.0)
+    wide = torch.tensor([[[-300.0, 300.0]]], dtype=default_dtype, device=default_device)
+
+    before = layer(y_mlc, y_jaws)
+    assert torch.equal(layer(y_mlc, y_jaws, None), before)
+    assert torch.equal(layer(y_mlc, y_jaws, wide), before)
+    assert torch.equal(layer(y_mlc, None, wide), layer(y_mlc))
+
+
+def test_x_jaws_block_closed_leaf_leakage_outside_their_opening(default_field_size, default_device, default_dtype):
+    """Closed leaves leak their transmission only inside the X-jaw opening; outside it the jaws block (0)."""
+    transmission = 0.02
+    config = MachineConfig(preset="test", head_scatter_amplitude=None, head_scatter_sigma=None,
+                           penumbra_fwhm=None, profile_corrections=None, mlc_transmission=transmission)
+    layer = FluenceMapLayer(config, field_size=default_field_size, device=default_device, dtype=default_dtype)
+    y_mlc, y_jaws = _closed_leaves_and_jaws(config, default_field_size, default_device, default_dtype, gap_mm=40.0)
+    x_jaws = torch.tensor([[[-50.0, 50.0]]], dtype=default_dtype, device=default_device)
+
+    without = layer(y_mlc, y_jaws)[0]       # [H, W], leaves travel along W
+    with_x = layer(y_mlc, y_jaws, x_jaws)[0]
+    x_mm = (torch.arange(default_field_size[1], device=default_device) + 0.5) - default_field_size[1] / 2
+
+    inside = x_mm.abs() < 49.0
+    outside = x_mm.abs() > 51.0
+    assert torch.equal(with_x[:, inside], without[:, inside])            # leaves' opening and leakage untouched
+    assert torch.all(with_x[:, outside] == 0.0)                         # blocked like outside the other jaws
+    assert torch.allclose(without[:, outside], torch.full_like(without[:, outside], transmission))  # leaked before
+    assert float(with_x[:, (x_mm.abs() > 25.0) & inside].mean()) == pytest.approx(transmission)
+
+
+def test_x_jaws_have_gradients(default_field_size, default_device, default_dtype):
+    config = MachineConfig(preset="test", head_scatter_amplitude=None, head_scatter_sigma=None,
+                           penumbra_fwhm=None, profile_corrections=None)
+    layer = FluenceMapLayer(config, field_size=default_field_size, device=default_device, dtype=default_dtype)
+    y_mlc, y_jaws = _closed_leaves_and_jaws(config, default_field_size, default_device, default_dtype, gap_mm=100.0)
+    x_jaws = torch.tensor([[[-20.3, 20.6]]], dtype=default_dtype, device=default_device, requires_grad=True)
+    layer(y_mlc, y_jaws, x_jaws).sum().backward()
+    assert x_jaws.grad[0, 0, 0] < 0 and x_jaws.grad[0, 0, 1] > 0      # opening the jaws adds fluence

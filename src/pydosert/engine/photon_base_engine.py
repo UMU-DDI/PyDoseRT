@@ -210,7 +210,8 @@ class PhotonBaseEngine(nn.Module):
 
         return (ix, iy, iz)
 
-    def _assert_sizes(self, density_image, leaf_positions, jaw_positions, mus, fluence_maps=None):
+    def _assert_sizes(self, density_image, leaf_positions, jaw_positions, mus, fluence_maps=None,
+                      x_jaw_positions=None):
         """Validate input tensor shapes, devices and dtypes for a forward pass.
 
         Args:
@@ -223,6 +224,8 @@ class PhotonBaseEngine(nn.Module):
             fluence_maps (torch.Tensor | None): Pre-computed fluence maps
                 [B, G, H, W] or [B*G, H, W]. When given, leaf/jaw positions are
                 not validated.
+            x_jaw_positions (torch.Tensor | None): Jaw positions along leaf travel
+                [B, G, 2], or None.
 
         Where B is the batch size, G the number of beams, N the number of leaf
         pairs, and (D, H, W) the dose-grid shape.
@@ -292,12 +295,17 @@ class PhotonBaseEngine(nn.Module):
                 if not (jaw_positions.shape == expected_jaw):
                     raise ShapeError(f"Jaw positions shape mismatch: expected {expected_jaw}, got {jaw_positions.shape}")
 
+            if x_jaw_positions is not None:
+                expected_x_jaw = (B, G, 2)
+                if not (x_jaw_positions.shape == expected_x_jaw):
+                    raise ShapeError(f"X jaw positions shape mismatch: expected {expected_x_jaw}, got {x_jaw_positions.shape}")
+
             devices = {leaf_positions.device, mus.device}
-            if jaw_positions is not None:
-                devices.add(jaw_positions.device)
             dtypes = {leaf_positions.dtype, mus.dtype}
-            if jaw_positions is not None:
-                dtypes.add(jaw_positions.dtype)
+            for jaws in (jaw_positions, x_jaw_positions):
+                if jaws is not None:
+                    devices.add(jaws.device)
+                    dtypes.add(jaws.dtype)
 
         if density_image is None:
             raise ValueError("CT image must be provided.")
@@ -329,6 +337,7 @@ class PhotonBaseEngine(nn.Module):
         density_image: torch.Tensor,
         return_intermediates: bool = False,
         fluence_maps: torch.Tensor | None = None,
+        x_jaw_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Runs the full dose calculation pipeline over all beams.
@@ -343,11 +352,14 @@ class PhotonBaseEngine(nn.Module):
             fluence_maps: Optional pre-computed fluence maps [B, G, H, W] or [B*G, H, W].
                 If provided, the FluenceMapLayer is skipped and leaf_positions/jaw_positions
                 are ignored. The maps are used directly as input to the FluenceVolumeLayer.
+            x_jaw_positions: Jaw positions along leaf travel [B, G, 2], or None (default) for
+                no such jaws. Not required when fluence_maps is provided.
 
         Returns:
             Dose tensor [B, D, H, W].
         """
-        self._check_inputs_match_engine(fluence_maps, leaf_positions, jaw_positions, mus, density_image)
+        self._check_inputs_match_engine(fluence_maps, leaf_positions, jaw_positions, mus, density_image,
+                                        x_jaw_positions)
 
         if not self.layers_initialized:
             raise EngineStateError(
@@ -355,7 +367,8 @@ class PhotonBaseEngine(nn.Module):
                 "template to the constructor, or call compute_dose(beam_input, ...) which "
                 "initializes them from the beams.")
 
-        self._assert_sizes(density_image, leaf_positions, jaw_positions, mus, fluence_maps=fluence_maps)
+        self._assert_sizes(density_image, leaf_positions, jaw_positions, mus, fluence_maps=fluence_maps,
+                           x_jaw_positions=x_jaw_positions)
 
         return self._forward_core(
             leaf_positions,
@@ -367,6 +380,7 @@ class PhotonBaseEngine(nn.Module):
             self.number_of_beams,
             return_intermediates,
             fluence_maps,
+            x_jaw_positions,
         )
 
     def _warn_if_rotation_clips(self, density_image: torch.Tensor) -> None:
@@ -441,10 +455,16 @@ class PhotonBaseEngine(nn.Module):
             leaf_positions = beam_input.leaf_positions.unsqueeze(0).unsqueeze(0)
             mus = beam_input.mu.unsqueeze(0).unsqueeze(0)
             jaw_positions = beam_input.jaw_positions.unsqueeze(0).unsqueeze(0)
+            x_jaw_positions = beam_input.x_jaw_positions
+            if x_jaw_positions is not None:
+                x_jaw_positions = x_jaw_positions.unsqueeze(0).unsqueeze(0)
         elif isinstance(beam_input, BeamSequence):
             leaf_positions = beam_input.leaf_positions.unsqueeze(0)
             mus = beam_input.mus.unsqueeze(0)
             jaw_positions = beam_input.jaw_positions.unsqueeze(0)
+            x_jaw_positions = beam_input.x_jaw_positions
+            if x_jaw_positions is not None:
+                x_jaw_positions = x_jaw_positions.unsqueeze(0)
 
         # Normalise fluence_maps to [1, G, H, W] so forward() can reshape to [B*G, H, W]
         if fluence_maps is not None and fluence_maps.dim() == 3:
@@ -464,6 +484,7 @@ class PhotonBaseEngine(nn.Module):
                 fluence_maps=fluence_maps,
                 chunk_size=chunk_size,
                 overwrite=overwrite,
+                x_jaw_positions=x_jaw_positions,
             )
 
         return self.forward(
@@ -473,6 +494,7 @@ class PhotonBaseEngine(nn.Module):
             density_image=ct_tensor,
             return_intermediates=return_intermediates,
             fluence_maps=fluence_maps,
+            x_jaw_positions=x_jaw_positions,
         )
 
     def _chunk_geometry_key(self, chunk_size: int) -> tuple:
@@ -505,6 +527,7 @@ class PhotonBaseEngine(nn.Module):
         fluence_maps: torch.Tensor | None,
         chunk_size: int,
         overwrite: bool,
+        x_jaw_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Compute dose in beam chunks to limit backward-pass peak memory.
@@ -521,6 +544,7 @@ class PhotonBaseEngine(nn.Module):
             fluence_maps (torch.Tensor | None): Pre-computed fluence maps [B, G, H, W], or None.
             chunk_size (int): Number of beams processed per checkpointed chunk.
             overwrite (bool): Force a rebuild of the cached per-chunk geometry.
+            x_jaw_positions (torch.Tensor | None): Jaw positions along leaf travel [B, G, 2], or None.
 
         Returns:
             torch.Tensor: Dose tensor [B, D, H, W] summed over all beams.
@@ -534,6 +558,7 @@ class PhotonBaseEngine(nn.Module):
         for start, end, geometry in self._chunk_geometry_cache:
             jaw_chunk = jaw_positions[:, start:end] if jaw_positions is not None else None
             fluence_chunk = fluence_maps[:, start:end] if fluence_maps is not None else None
+            x_jaw_chunk = x_jaw_positions[:, start:end] if x_jaw_positions is not None else None
             chunk_dose = checkpoint(
                 self._forward_core,
                 leaf_positions[:, start:end],
@@ -545,6 +570,7 @@ class PhotonBaseEngine(nn.Module):
                 end - start,
                 False,
                 fluence_chunk,
+                x_jaw_chunk,
                 use_reentrant=False,
             )
             dose = chunk_dose if dose is None else dose + chunk_dose
@@ -662,6 +688,7 @@ class PhotonBaseEngine(nn.Module):
         number_of_beams: int,
         return_intermediates: bool = False,
         fluence_maps: torch.Tensor | None = None,
+        x_jaw_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Run the dose pipeline for a (possibly partial) set of beams.
@@ -669,6 +696,7 @@ class PhotonBaseEngine(nn.Module):
         ``geometry`` is the context produced by ``_full_geometry`` (full beam set) or
         ``_build_chunk_geometry`` (a single chunk). ``number_of_beams`` is the number
         of beams in this call, which may be smaller than ``self.number_of_beams`` when
-        chunking. Must return a dose tensor [B, D, H, W] summed over the given beams.
+        chunking. ``x_jaw_positions`` [B, G, 2] are the jaws along leaf travel, or None.
+        Must return a dose tensor [B, D, H, W] summed over the given beams.
         """
         raise NotImplementedError

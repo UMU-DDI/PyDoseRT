@@ -207,14 +207,20 @@ class FluenceMapLayer(nn.Module):
 
     def forward(
         self, leaf_positions: torch.Tensor, 
-        jaw_positions: torch.Tensor = None
+        jaw_positions: torch.Tensor = None,
+        x_jaw_positions: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Computes the fluence map from leaf and jaw positions.
 
         Args:
             leaf_positions (torch.Tensor): Tensor of leaf positions of shape [B, G, N, 2].
-            jaw_positions (torch.Tensor): Tensor of jaw positions of shape [B, G, 2].
+            jaw_positions (torch.Tensor): Tensor of jaw positions of shape [B, G, 2], across the
+                leaf rows (along H).
+            x_jaw_positions (torch.Tensor, optional): Tensor of jaw positions of shape [B, G, 2]
+                along leaf travel (along W). Outside their opening the fluence is blocked as
+                outside the other jaws, so closed-leaf transmission passes only inside it.
+                None (default) leaves the field along W to the leaves alone.
 
         Returns:
             torch.Tensor: Fluence map tensor of shape [B*G, H, W].
@@ -267,6 +273,13 @@ class FluenceMapLayer(nn.Module):
             jaw_mask = jaw_mask.repeat(1, W, 1, 1)
 
             mask *= jaw_mask
+
+        # ── X-jaw aperture mask (along leaf travel) ──────────────────────────────
+        if x_jaw_positions is not None:
+            x_jaw_positions = x_jaw_positions.reshape(B * G, 2)  # [B*G, 2]
+            x_jaw_mask = fractional_box_overlap(d[:, :, 0], x_jaw_positions[:, 0:1], x_jaw_positions[:, 1:2],
+                                                pixel_size=self.pixel_size_mm)  # [B*G, W]
+            mask *= x_jaw_mask.view(B * G, W, 1, 1)
 
         # aperture: [B*G, W, H, 1] → [B*G, 1, H, W]
         aperture = mask.permute(0, 3, 2, 1)

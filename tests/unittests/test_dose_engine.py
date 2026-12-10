@@ -2,11 +2,13 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parent.parent.absolute()))
+from dataclasses import replace
+
 import pytest
 import torch
 from pydosert import DoseEngine
 from pydosert.exceptions import ShapeError
-from pydosert.data import BeamSequence
+from pydosert.data import BeamSequence, MachineConfig
 
 
 # ---------------------------------------------------------------------------
@@ -425,3 +427,76 @@ def test_calibrate_runs_and_sets_the_energy_scale(default_machine_config, defaul
     engine.calibrate(verbose=False)
     assert engine.machine_config.mean_photon_energy_MeV > 0
     assert not engine.layers_initialized
+
+
+# ---------------------------------------------------------------------------
+# X jaws (along leaf travel)
+# ---------------------------------------------------------------------------
+
+def _leaky_arc(default_device, default_dtype, x_jaws=None):
+    """Four beams, every leaf pair open 30 mm at the centre, Y jaws open, collimator 0 and 30 deg."""
+    seq = BeamSequence.create(
+        gantry_angles_deg=[0.0, 90.0, 180.0, 270.0],
+        collimator_angles_deg=[0.0, 30.0, 0.0, 30.0],
+        number_of_leaf_pairs=10,
+        field_size=(400, 400),
+        iso_center=(96.0, 96.0, 96.0),
+        open_field_size=30.0,
+        device=default_device,
+        dtype=default_dtype,
+        requires_grad=False,
+    )
+    jaws = torch.tensor([-60.0, 60.0], device=default_device, dtype=default_dtype).expand(4, 2).clone()
+    return replace(seq, jaw_positions=jaws, x_jaw_positions=x_jaws)
+
+
+@pytest.fixture
+def leaky_engine(default_resolution, default_ct_array_shape, default_kernel_size, default_device, default_dtype):
+    config = MachineConfig(preset="test", head_scatter_amplitude=None, head_scatter_sigma=None,
+                           penumbra_fwhm=[3.0, 3.0], profile_corrections=None, mlc_transmission=0.05)
+    return DoseEngine(machine_config=config, kernel_size=default_kernel_size,
+                      dose_grid_spacing=default_resolution, dose_grid_shape=default_ct_array_shape,
+                      beam_template=_leaky_arc(default_device, default_dtype),
+                      device=default_device, dtype=default_dtype)
+
+
+def test_x_jaws_none_or_wide_open_leave_the_dose_unchanged(leaky_engine, default_ct_array_shape,
+                                                          default_device, default_dtype):
+    water = torch.ones((1, *default_ct_array_shape), device=default_device, dtype=default_dtype)
+    wide = torch.tensor([-300.0, 300.0], device=default_device, dtype=default_dtype).expand(4, 2).clone()
+    before = leaky_engine.compute_dose(_leaky_arc(default_device, default_dtype), density_image=water)
+    assert torch.equal(leaky_engine.compute_dose(_leaky_arc(default_device, default_dtype, wide),
+                                                 density_image=water), before)
+
+
+def test_x_jaws_cut_the_leakage_outside_and_keep_the_field(leaky_engine, default_ct_array_shape,
+                                                         default_resolution, default_device, default_dtype):
+    water = torch.ones((1, *default_ct_array_shape), device=default_device, dtype=default_dtype)
+    x_jaws = torch.tensor([-25.0, 25.0], device=default_device, dtype=default_dtype).expand(4, 2).clone()
+    without = leaky_engine.compute_dose(_leaky_arc(default_device, default_dtype), density_image=water)[0]
+    with_x = leaky_engine.compute_dose(_leaky_arc(default_device, default_dtype, x_jaws), density_image=water)[0]
+
+    # inside the Y jaws (+-60 mm along H, the rotation axis), by distance from the isocentre in (D, W)
+    without, with_x = without[22:42], with_x[22:42]
+    d = torch.arange(default_ct_array_shape[1], device=default_device) * default_resolution[1] - 96.0
+    w = torch.arange(default_ct_array_shape[2], device=default_device) * default_resolution[2] - 96.0
+    r = torch.sqrt(d[:, None] ** 2 + w[None, :] ** 2)
+    centre, far = r < 5.0, r > 60.0
+    assert torch.allclose(with_x[:, centre], without[:, centre], rtol=0.01)   # the 30 mm field stays
+    assert float(with_x[:, far].sum()) < 0.8 * float(without[:, far].sum())   # the leakage is cut
+
+
+def test_x_jaws_through_forward_and_chunks_agree(leaky_engine, default_ct_array_shape, default_device, default_dtype):
+    water = torch.ones((1, *default_ct_array_shape), device=default_device, dtype=default_dtype)
+    x_jaws = torch.tensor([[-25.0, 25.0], [-10.0, 40.0], [-30.0, 5.0], [-20.0, 20.0]],
+                          device=default_device, dtype=default_dtype)
+    seq = _leaky_arc(default_device, default_dtype, x_jaws)
+    full = leaky_engine.compute_dose(seq, density_image=water)
+    chunked = leaky_engine.compute_dose(seq, density_image=water, beam_chunk_size=1)
+    direct = leaky_engine.forward(seq.leaf_positions[None], seq.mus[None], seq.jaw_positions[None], water,
+                                  x_jaw_positions=x_jaws[None])
+    assert torch.allclose(chunked, full, rtol=1e-5, atol=1e-6 * float(full.max()))
+    assert torch.equal(direct, full)
+    with pytest.raises(ShapeError, match="X jaw"):
+        leaky_engine.forward(seq.leaf_positions[None], seq.mus[None], seq.jaw_positions[None], water,
+                             x_jaw_positions=x_jaws)
