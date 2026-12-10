@@ -81,8 +81,10 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
     Convert a pyconvert Plan (from RTPLAN or pyconvert's plan JSON) into per-control-point Beams.
 
     Each control point becomes a Beam: leaf_positions [N, 2] from MLCX, jaw_positions [2] from
-    the ASYMY (or Y) jaw, and mu the MU delivered on the way into that control point (zero at
-    the first), from pyconvert's normalised cumulative meterset weights.
+    the ASYMY (or Y) jaw, x_jaw_positions [2] from the ASYMX (or X) jaw (None for a beam
+    without one), and mu the MU delivered on the way into that control point (zero at the
+    first), from pyconvert's normalised cumulative meterset weights. A device omitted at a
+    control point keeps its previous position (pyconvert).
 
     Returns:
         dict[str, tuple[list[Beam], int]]: Keyed by "{SOPInstanceUID}_{BeamNumber}", each value
@@ -102,6 +104,7 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
             if not cp.is_active:
                 continue
             jaws = cp.get_asym_y() if cp.get_asym_y() is not None else cp.get_pos_data("Y")
+            x_jaws = cp.get_asym_x() if cp.get_asym_x() is not None else cp.get_pos_data("X")
             mu_value = meterset * float(cp.cumulative_meterset_weight)
             beam_data.append(Beam(
                 gantry_angle=math.radians(cp.gantry_angle),
@@ -110,6 +113,7 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
                 mu=torch.from_numpy(np.array(mu_value - old_mu_value)),
                 leaf_positions=torch.from_numpy(np.asarray(cp.get_mlc_x(), dtype=np.float64)),
                 jaw_positions=torch.from_numpy(np.asarray(jaws, dtype=np.float64)),
+                x_jaw_positions=None if x_jaws is None else torch.from_numpy(np.asarray(x_jaws, dtype=np.float64)),
                 field_size=(400, 400),
                 sid=float(info["SourceAxisDistance"]),
                 iso_center=(iso_z, iso_y, iso_x),
