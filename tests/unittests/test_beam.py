@@ -366,3 +366,49 @@ class TestBeamSequence:
             assert beam_seq.leaf_positions.dtype == dtype
             assert beam_seq.jaw_positions.dtype == dtype
             assert beam_seq.mus.dtype == dtype
+
+class TestXJaws:
+    """Optional jaws along leaf travel (DICOM ASYMX / X)."""
+
+    def _sequence(self, device, dtype, x_jaws=None):
+        seq = BeamSequence.create(
+            gantry_angles_deg=[0.0, 2.0, 4.0],
+            number_of_leaf_pairs=10,
+            field_size=(400, 400),
+            iso_center=(0.0, 0.0, 0.0),
+            device=device,
+            dtype=dtype,
+            requires_grad=False,
+        )
+        return dataclasses.replace(seq, x_jaw_positions=x_jaws)
+
+    def test_default_is_none_everywhere(self, default_device, default_dtype):
+        seq = self._sequence(default_device, default_dtype)
+        assert seq.x_jaw_positions is None
+        assert seq.to_delivery().x_jaw_positions is None
+        assert seq[0].x_jaw_positions is None
+        assert BeamSequence.from_beams(list(seq)).x_jaw_positions is None
+
+    def test_to_delivery_averages_consecutive_control_points(self, default_device, default_dtype):
+        x_jaws = torch.tensor([[-50.0, 40.0], [-30.0, 60.0], [-10.0, 20.0]], device=default_device, dtype=default_dtype)
+        delivery = self._sequence(default_device, default_dtype, x_jaws).to_delivery()
+        expected = torch.tensor([[-40.0, 50.0], [-20.0, 40.0]], device=default_device, dtype=default_dtype)
+        assert torch.equal(delivery.x_jaw_positions, expected)
+
+    def test_carried_through_indexing_and_copies(self, default_device, default_dtype):
+        x_jaws = torch.tensor([[-50.0, 40.0], [-30.0, 60.0], [-10.0, 20.0]], device=default_device, dtype=default_dtype)
+        seq = self._sequence(default_device, default_dtype, x_jaws)
+        assert torch.equal(seq[1].x_jaw_positions, x_jaws[1])
+        assert torch.equal(seq[1:].x_jaw_positions, x_jaws[1:])
+        assert torch.equal(seq.slice(0, 2).x_jaw_positions, x_jaws[:2])
+        for copy in (seq.clone(), seq.detach(), seq.to(default_device), BeamSequence.from_beams(list(seq))):
+            assert torch.equal(copy.x_jaw_positions, x_jaws)
+        assert torch.equal(seq[0].clone().x_jaw_positions, x_jaws[0])
+
+    def test_shape_is_checked_and_mixed_beams_refused(self, default_device, default_dtype):
+        with pytest.raises(Exception, match="x_jaw_positions shape"):
+            self._sequence(default_device, default_dtype, torch.zeros(2, 2, device=default_device, dtype=default_dtype))
+        beams = list(self._sequence(default_device, default_dtype))
+        beams[0] = dataclasses.replace(beams[0], x_jaw_positions=torch.zeros(2, device=default_device, dtype=default_dtype))
+        with pytest.raises(Exception, match="x_jaw_positions"):
+            BeamSequence.from_beams(beams)

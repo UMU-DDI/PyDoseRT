@@ -103,7 +103,7 @@ class Beam:
     iso_center: tuple[float, float, float] = (0, 0, 0)
     sid: float = 1000.0
     ssd: float = None
-    x_jaw_positions: Optional[torch.Tensor] = None  # [2] or None
+    x_jaw_positions: torch.Tensor | None = None  # [2] or None
 
     @classmethod
     def create(
@@ -305,7 +305,7 @@ class BeamSequence:
     sid: float
     gantry_angles: Optional[torch.Tensor] = None  # [CP] in radians, or None to use engine's
     collimator_angles: Optional[torch.Tensor] = None
-    x_jaw_positions: Optional[torch.Tensor] = None  # [CP, 2] or None
+    x_jaw_positions: torch.Tensor | None = None  # [CP, 2] or None
 
     @property
     def has_gantry_angles(self) -> bool:
