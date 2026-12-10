@@ -115,11 +115,13 @@ class PencilDepthEngine(DoseEngine):
                   central_depths: torch.Tensor, density_image: torch.Tensor,
                   rotation_layer: nn.Module, keep_fluence: bool = False):
         """``DoseEngine._bev_dose`` with the in-field fluence convolved per pencil depth."""
+        contamination = self.machine_config.electron_contamination is not None
         with torch.no_grad():
             depths = PencilDepthLayer(
                 self.dose_grid_shape, self.iso_center, self.dose_grid_spacing,
                 rotation_layer.rot_angles_rad, device=self.device,
-                dtype=self.dtype)(density_image)                     # [B*G, D, H, W]
+                dtype=self.dtype)(density_image, return_tissue=contamination)
+            depths, tissue = depths if contamination else (depths, None)  # [B*G, D, H, W]
         fluence = self.fluence_volume_layer(fluence_maps)
         kept = fluence if keep_fluence else None
         # In-field fluence gets its own per-pencil depth. The remainder -- MLC
@@ -149,6 +151,12 @@ class PencilDepthEngine(DoseEngine):
             del primary
             dose[:, :, h0:h1, w0:w1] += part.to(dose.dtype)
             del part
-        if self.machine_config.electron_contamination is not None:
-            dose = self._add_electron_contamination(dose, fluence_maps, depths)
+        if contamination:
+            # The term's (d > 0) step was meant to vanish in front of the skin, but air
+            # voxels touching the skin carry a small interpolated depth, so they got
+            # contamination dose, switched on or off by rounding (float16). Gating by
+            # the voxel's own density makes it zero in air at any precision; inside the
+            # patient every voxel is tissue and nothing changes.
+            dose = self._add_electron_contamination(
+                dose, fluence_maps, depths.masked_fill(~tissue, 0))
         return dose, kept

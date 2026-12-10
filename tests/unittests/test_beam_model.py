@@ -94,3 +94,19 @@ def test_fluence_map_layer_output_factor_responds_to_field_size(default_device):
     large = _center_fluence(150.0, 150.0) # 300 x 300 mm -> OF < 1.0
     assert small > 1.10
     assert large < 0.90
+
+
+def test_pencil_depth_tissue_mask_is_the_resampled_density(default_device):
+    """return_tissue marks BEV voxels whose own density exceeds TISSUE_DENSITY: a water
+    slab behind an air gap, seen along the depth axis, is tissue exactly where it is."""
+    H, D, W, step = 16, 30, 16, 2.0
+    density = torch.ones(1, H, D, W, device=default_device)
+    density[:, :, :10, :] = 0.0                     # 10 voxels of air in front
+    density[:, :, 20:22, :] = 0.2                   # lung-like layer still counts as tissue
+    iso = ((H - 1) * step / 2, (D - 1) * step / 2, (W - 1) * step / 2)
+    layer = PencilDepthLayer((H, D, W), iso, (step,) * 3, torch.tensor([0.0]), device=default_device)
+    depth, tissue = layer(density, return_tissue=True)
+    torch.testing.assert_close(depth, layer(density))
+    col = tissue[0, :, H // 2, W // 2]
+    assert not col[:10].any() and col[10:].all()
+    assert tissue.dtype == torch.bool and tissue.shape == depth.shape

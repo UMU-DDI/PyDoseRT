@@ -40,6 +40,10 @@ class PencilDepthLayer(nn.Module):
         dtype: Dtype the depth is stored in; it is computed in float32.
     """
 
+    #: Relative density above which a BEV voxel counts as patient (lung ~0.2-0.3 and
+    #: partial-volume skin voxels included; air ~0.001 excluded).
+    TISSUE_DENSITY = 0.05
+
     def __init__(self, ct_array_shape, iso_center, resolution, gantry_angles,
                  device=None, dtype=torch.float32) -> None:
         super().__init__()
@@ -75,7 +79,7 @@ class PencilDepthLayer(nn.Module):
             out[:, g] = self._bev_one(slices, g, B, H, D, W)
         return out
 
-    def forward(self, density: torch.Tensor) -> torch.Tensor:
+    def forward(self, density: torch.Tensor, return_tissue: bool = False):
         """Per-pencil radiological depth ``[B*G, D, H, W]`` in density x mm.
 
         Beams are resampled and summed one at a time, in float32, and stored in
@@ -84,20 +88,30 @@ class PencilDepthLayer(nn.Module):
 
         Args:
             density: Patient relative density ``[B, H, D, W]``.
+            return_tissue: Also return the boolean BEV mask of voxels whose own
+                (resampled) density exceeds ``TISSUE_DENSITY``, computed in float32
+                before the depth is stored, so it does not depend on the layer dtype.
 
         Returns:
             Depth at each BEV voxel centre, by the same midpoint rule as
-            ``RadiologicalDepthLayer``: ``(cumsum(rho) - rho / 2) * step``.
+            ``RadiologicalDepthLayer``: ``(cumsum(rho) - rho / 2) * step``;
+            with ``return_tissue``, the tuple ``(depth, tissue [B*G, D, H, W] bool)``.
         """
         with torch.no_grad():
             B, H, D, W = density.shape
             G = self.inv_grid.shape[1]
             depth = torch.empty((B, G, D, H, W), device=density.device, dtype=self.dtype)
+            tissue = (torch.empty((B, G, D, H, W), device=density.device, dtype=torch.bool)
+                      if return_tissue else None)
             slices = density.float().reshape(B * H, 1, D, W)
             for g in range(G):
                 rho = self._bev_one(slices, g, B, H, D, W)
                 d = torch.cumsum(rho, dim=1)
                 d.sub_(rho, alpha=0.5).mul_(self.step_mm)
                 depth[:, g] = d
+                if tissue is not None:
+                    tissue[:, g] = rho > self.TISSUE_DENSITY
                 del rho, d
+            if tissue is not None:
+                return depth.reshape(B * G, D, H, W), tissue.reshape(B * G, D, H, W)
             return depth.reshape(B * G, D, H, W)
