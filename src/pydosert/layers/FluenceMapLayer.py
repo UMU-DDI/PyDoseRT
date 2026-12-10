@@ -284,25 +284,18 @@ class FluenceMapLayer(nn.Module):
         # aperture: [B*G, W, H, 1] → [B*G, 1, H, W]
         aperture = mask.permute(0, 3, 2, 1)
 
-        # ── Estimate jaw field sizes for OF / Sc (from the jaw mask alone) ──────
+        # ── Estimate field sizes for OF / Sc from the aperture's projected profiles ──
+        # The aperture already holds the jaws, so for a rectangular field these are its
+        # width along leaf travel (W) and its height across the rows (H): the nominal
+        # field sizes the output-factor table is commissioned against.
         need_field_size = self.use_output_factor or self.use_sc_model
         if need_field_size:
-            if jaw_positions is not None:
-                # jaw_mask is [B*G, W, H, 1]; average over the orthogonal axis
-                field_size_x_mm = estimate_field_size_1d(
-                    jaw_mask.permute(0, 2, 1, 3).mean(dim=1).squeeze(2), self.pixel_size_mm
-                )
-                field_size_y_mm = estimate_field_size_1d(
-                    jaw_mask.mean(dim=2).squeeze(2), self.pixel_size_mm
-                )
-            else:
-                # No jaws: use the MLC aperture projected profiles
-                field_size_x_mm = estimate_field_size_1d(
-                    aperture.mean(dim=2).squeeze(1), self.pixel_size_mm
-                )
-                field_size_y_mm = estimate_field_size_1d(
-                    aperture.mean(dim=3).squeeze(1), self.pixel_size_mm
-                )
+            field_size_x_mm = estimate_field_size_1d(
+                aperture.mean(dim=2).squeeze(1), self.pixel_size_mm
+            )
+            field_size_y_mm = estimate_field_size_1d(
+                aperture.mean(dim=3).squeeze(1), self.pixel_size_mm
+            )
 
         # ════════════════════════════════════════════════════════════════════════
         # Physics pipeline

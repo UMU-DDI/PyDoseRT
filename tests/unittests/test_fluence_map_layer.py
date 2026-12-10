@@ -238,3 +238,26 @@ def test_x_jaws_have_gradients(default_field_size, default_device, default_dtype
     x_jaws = torch.tensor([[[-20.3, 20.6]]], dtype=default_dtype, device=default_device, requires_grad=True)
     layer(y_mlc, y_jaws, x_jaws).sum().backward()
     assert x_jaws.grad[0, 0, 0] < 0 and x_jaws.grad[0, 0, 1] > 0      # opening the jaws adds fluence
+
+
+@pytest.mark.parametrize("x_jaws", [False, True])
+def test_jaw_defined_fields_get_their_output_factors(default_device, default_dtype, x_jaws):
+    """A 5x5 and a 20x20 cm field read the output-factor table at 50 and 200 mm.
+
+    The field is shaped by the jaws across the rows and, along leaf travel, by the X jaws
+    (leaves retracted) or by the leaves.
+    """
+    config = MachineConfig(preset="varian_10MV", head_scatter_amplitude=None, head_scatter_sigma=None,
+                           penumbra_fwhm=None, profile_corrections=None)
+    sizes, factors = config.output_factors
+    layer = FluenceMapLayer(config, field_size=(400, 400), device=default_device, dtype=default_dtype)
+    centre = {}
+    for side in (50.0, 200.0):
+        leaves = torch.zeros(1, 1, config.number_of_leaf_pairs, 2, device=default_device, dtype=default_dtype)
+        leaf_half = 195.0 if x_jaws else side / 2
+        leaves[..., 0], leaves[..., 1] = -leaf_half, leaf_half
+        jaws = torch.tensor([[[-side / 2, side / 2]]], device=default_device, dtype=default_dtype)
+        x = jaws.clone() if x_jaws else None
+        centre[side] = float(layer(leaves, jaws, x)[0, 200, 200])
+    assert centre[50.0] == pytest.approx(factors[sizes.index(50.0)], rel=1e-5)
+    assert centre[200.0] == pytest.approx(factors[sizes.index(200.0)], rel=1e-5)
