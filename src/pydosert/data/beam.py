@@ -91,6 +91,8 @@ class Beam:
         iso_center (tuple[float, float, float]): Isocenter position (x, y, z) in mm.
         sid (float): Source-to-isocenter distance in mm.
         ssd (float): Source-to-surface distance in mm.
+        x_jaw_positions (Optional[torch.Tensor]): Jaw positions [2] along leaf travel
+            (lower, upper) in mm at the isocentre, or None for no such jaws.
     """
     gantry_angle: float  # radians
     collimator_angle: float # radians
@@ -101,6 +103,7 @@ class Beam:
     iso_center: tuple[float, float, float] = (0, 0, 0)
     sid: float = 1000.0
     ssd: float = None
+    x_jaw_positions: Optional[torch.Tensor] = None  # [2] or None
 
     @classmethod
     def create(
@@ -192,6 +195,7 @@ class Beam:
         return (
             self.leaf_positions.requires_grad or
             self.jaw_positions.requires_grad or
+            (self.x_jaw_positions is not None and self.x_jaw_positions.requires_grad) or
             self.mu.requires_grad
         )
 
@@ -211,7 +215,8 @@ class Beam:
             field_size=self.field_size,
             iso_center=self.iso_center,
             sid=self.sid,
-            ssd=self.ssd
+            ssd=self.ssd,
+            x_jaw_positions=None if self.x_jaw_positions is None else self.x_jaw_positions.detach(),
         )
 
     def clone(self) -> Beam:
@@ -230,7 +235,8 @@ class Beam:
             field_size=self.field_size,
             iso_center=self.iso_center,
             sid=self.sid,
-            ssd=self.ssd
+            ssd=self.ssd,
+            x_jaw_positions=None if self.x_jaw_positions is None else self.x_jaw_positions.clone(),
         )
 
     def to(self, device: torch.device | str) -> Beam:
@@ -252,7 +258,8 @@ class Beam:
             field_size=self.field_size,
             iso_center=self.iso_center,
             sid=self.sid,
-            ssd=self.ssd
+            ssd=self.ssd,
+            x_jaw_positions=None if self.x_jaw_positions is None else self.x_jaw_positions.to(device),
         )
 
 
@@ -276,6 +283,9 @@ class BeamSequence:
         sid (float): Source-to-isocenter distance in mm.
         gantry_angles (Optional[torch.Tensor]): Gantry angles in radians [CP], or None to use engine's angles.
         collimator_angles (Optional[torch.Tensor]): Collimator (BLD) angles in radians [CP], or None.
+        x_jaw_positions (Optional[torch.Tensor]): Jaw positions [CP, 2] along leaf travel
+            (lower, upper) in mm at the isocentre (DICOM ASYMX / X), or None (default) for
+            no such jaws: the leaves alone shape the field along their travel.
 
     Example - From DICOM:
         >>> beam_seq = BeamSequence.from_treatment_config(treatment_config)
@@ -295,6 +305,7 @@ class BeamSequence:
     sid: float
     gantry_angles: Optional[torch.Tensor] = None  # [CP] in radians, or None to use engine's
     collimator_angles: Optional[torch.Tensor] = None
+    x_jaw_positions: Optional[torch.Tensor] = None  # [CP, 2] or None
 
     @property
     def has_gantry_angles(self) -> bool:
@@ -314,6 +325,8 @@ class BeamSequence:
             raise ShapeError(f"leaf_positions shape should be [CP, N, 2], got: {self.leaf_positions.shape}")
         if self.jaw_positions.shape != (CP, 2):
             raise ShapeError(f"jaw_positions shape {self.jaw_positions.shape} doesn't match expected ({CP}, 2)")
+        if self.x_jaw_positions is not None and self.x_jaw_positions.shape != (CP, 2):
+            raise ShapeError(f"x_jaw_positions shape {self.x_jaw_positions.shape} doesn't match expected ({CP}, 2)")
 
     @staticmethod
     def stack(sequences: list[BeamSequence]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -442,6 +455,7 @@ class BeamSequence:
         mus: torch.Tensor,
         jaw_positions: torch.Tensor,
         dose_engine: 'DoseEngine',
+        x_jaw_positions: torch.Tensor | None = None,
     ) -> BeamSequence:
         """
         Create a BeamSequence from tensors, filling metadata from the dose engine.
@@ -454,6 +468,7 @@ class BeamSequence:
             mus (torch.Tensor): Monitor units [CP] where CP is number of control points.
             jaw_positions (torch.Tensor): Jaw positions [CP, 2] where 2=(lower, upper).
             dose_engine (DoseEngine): Instance to extract metadata from.
+            x_jaw_positions (torch.Tensor | None): Jaw positions along leaf travel [CP, 2], or None.
 
         Returns:
             BeamSequence: Ready to use with the dose engine (gradients flow through).
@@ -529,6 +544,7 @@ class BeamSequence:
             iso_center=dose_engine.iso_center,
             sid=dose_engine.SID,
             field_size=dose_engine.field_size,
+            x_jaw_positions=x_jaw_positions,
         )
     
     @classmethod
@@ -541,8 +557,8 @@ class BeamSequence:
         collimator_angles: torch.Tensor,
         iso_center: float,
         sid: float,
-        field_size: tuple[float, float]
-
+        field_size: tuple[float, float],
+        x_jaw_positions: torch.Tensor | None = None,
     ) -> BeamSequence:
         """
         Create a BeamSequence from raw tensors.
@@ -556,6 +572,7 @@ class BeamSequence:
             iso_center (float): Isocenter position (x, y, z) in mm.
             sid (float): Source-to-isocenter distance in mm.
             field_size (tuple[float, float]): Field size (width, height) in mm.
+            x_jaw_positions (torch.Tensor | None): Jaw positions along leaf travel [CP, 2], or None.
 
         Returns:
             BeamSequence: Wraps the provided tensors (no copy, gradients flow through).
@@ -568,7 +585,8 @@ class BeamSequence:
             collimator_angles=collimator_angles,
             iso_center=iso_center,
             sid=sid,
-            field_size=field_size
+            field_size=field_size,
+            x_jaw_positions=x_jaw_positions,
         )
 
     @staticmethod
@@ -652,6 +670,11 @@ class BeamSequence:
         # jaw_positions: [2] -> [CP, 2]
         jaw_positions = torch.stack([b.jaw_positions for b in beams], dim=0)  # [CP, 2]
 
+        has_x_jaws = [b.x_jaw_positions is not None for b in beams]
+        if any(has_x_jaws) and not all(has_x_jaws):
+            raise ShapeError("Some beams have x_jaw_positions and some do not.")
+        x_jaw_positions = torch.stack([b.x_jaw_positions for b in beams], dim=0) if all(has_x_jaws) else None
+
         if np.all([np.all(b.iso_center == beams[0].iso_center) for b in beams]):
             iso_center = beams[0].iso_center
         else:
@@ -679,7 +702,8 @@ class BeamSequence:
             collimator_angles=collimator_angles,
             iso_center=iso_center,
             sid=sid,
-            field_size=field_size
+            field_size=field_size,
+            x_jaw_positions=x_jaw_positions,
         )
 
     def __len__(self) -> int:
@@ -716,6 +740,7 @@ class BeamSequence:
                 field_size=self.field_size,
                 iso_center=self.iso_center,
                 sid=self.sid,
+                x_jaw_positions=self.x_jaw_positions[idx, :] if self.x_jaw_positions is not None else None,
             )
         else:
             if idx < 0:
@@ -737,7 +762,8 @@ class BeamSequence:
                 jaw_positions=self.jaw_positions[idx, :],       # [2]
                 field_size=self.field_size,
                 iso_center=self.iso_center,
-                sid=self.sid
+                sid=self.sid,
+                x_jaw_positions=self.x_jaw_positions[idx, :] if self.x_jaw_positions is not None else None,
             )
 
     def __iter__(self) -> Iterator[Beam]:
@@ -771,6 +797,7 @@ class BeamSequence:
         return (
             self.leaf_positions.requires_grad or
             self.jaw_positions.requires_grad or
+            (self.x_jaw_positions is not None and self.x_jaw_positions.requires_grad) or
             self.mus.requires_grad
         )
 
@@ -797,7 +824,8 @@ class BeamSequence:
             collimator_angles=self.collimator_angles.detach() if self.collimator_angles is not None else None,
             field_size=self.field_size,
             iso_center=self.iso_center,
-            sid=self.sid
+            sid=self.sid,
+            x_jaw_positions=self.x_jaw_positions.detach() if self.x_jaw_positions is not None else None,
         )
 
     def clone(self) -> BeamSequence:
@@ -816,7 +844,8 @@ class BeamSequence:
             collimator_angles=self.collimator_angles.clone() if self.collimator_angles is not None else None,
             field_size=self.field_size,
             iso_center=self.iso_center,
-            sid=self.sid
+            sid=self.sid,
+            x_jaw_positions=self.x_jaw_positions.clone() if self.x_jaw_positions is not None else None,
         )
 
     def to(self, device: torch.device | str) -> BeamSequence:
@@ -837,7 +866,8 @@ class BeamSequence:
             collimator_angles=self.collimator_angles.to(device) if self.collimator_angles is not None else None,
             field_size=self.field_size,
             iso_center=self.iso_center,
-            sid=self.sid
+            sid=self.sid,
+            x_jaw_positions=self.x_jaw_positions.to(device) if self.x_jaw_positions is not None else None,
         )
 
     def slice(self, start: int, end: int) -> BeamSequence:
@@ -862,7 +892,8 @@ class BeamSequence:
             collimator_angles=self.collimator_angles[start:end] if self.collimator_angles is not None else None,
             field_size=self.field_size,
             iso_center=self.iso_center,
-            sid=self.sid
+            sid=self.sid,
+            x_jaw_positions=self.x_jaw_positions[start:end, :] if self.x_jaw_positions is not None else None,
         )
 
     def to_delivery(self) -> BeamSequence:
@@ -884,8 +915,9 @@ class BeamSequence:
 
         Returns:
             BeamSequence: CP-1 averaged delivery positions with leaf_positions
-                [CP-1, N, 2], jaw_positions [CP-1, 2], mus [CP-1] and angle
-                tensors [CP-1] (angles averaged along the shortest arc).
+                [CP-1, N, 2], jaw_positions [CP-1, 2], x_jaw_positions [CP-1, 2]
+                (if set), mus [CP-1] and angle tensors [CP-1] (angles averaged
+                along the shortest arc).
 
         Raises:
             ValueError: If the sequence has fewer than 2 control points.
@@ -908,6 +940,13 @@ class BeamSequence:
         avg_jaw_positions = (
             self.jaw_positions[:-1, :] + self.jaw_positions[1:, :]
         ) / 2
+
+        # x_jaw_positions: [CP, 2] -> [CP-1, 2], as the jaws above
+        avg_x_jaw_positions = None
+        if self.x_jaw_positions is not None:
+            avg_x_jaw_positions = (
+                self.x_jaw_positions[:-1, :] + self.x_jaw_positions[1:, :]
+            ) / 2
 
         two_pi = 2 * math.pi
         avg_gantry_angles = None
@@ -934,7 +973,8 @@ class BeamSequence:
             collimator_angles=avg_collimator_angles,
             field_size=self.field_size,
             iso_center=self.iso_center,
-            sid=self.sid
+            sid=self.sid,
+            x_jaw_positions=avg_x_jaw_positions,
         )
 
     @property
@@ -962,7 +1002,7 @@ class BeamSequence:
 
     def requires_grad_(self, requires_grad: bool = True) -> BeamSequence:
         """
-        Set requires_grad on leaf_positions, jaw_positions and mus in place.
+        Set requires_grad on leaf_positions, jaw_positions, x_jaw_positions (if set) and mus in place.
 
         Args:
             requires_grad (bool): Whether the tensors should track gradients.
@@ -972,5 +1012,7 @@ class BeamSequence:
         """
         self.leaf_positions.requires_grad_(requires_grad)
         self.jaw_positions.requires_grad_(requires_grad)
+        if self.x_jaw_positions is not None:
+            self.x_jaw_positions.requires_grad_(requires_grad)
         self.mus.requires_grad_(requires_grad)
         return self
