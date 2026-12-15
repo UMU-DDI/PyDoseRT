@@ -2,6 +2,7 @@
 
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parent.parent.absolute()))
@@ -20,6 +21,7 @@ from pydosert.data import Beam, BeamSequence, Patient
 from pydosert.data.exporters import export_dose_dicom, export_nifti
 from pydosert.data.loaders import _pad_patient_to_cylinder, load_case
 from pydosert.data.utils.dicom_utils import fetch_plan_data, load_dose, match_structure_names, plan_to_beams
+from pydosert.utils.utils import export_plan
 
 N_LEAVES = 4
 ISO_XYZ = (10.0, -20.0, 30.0)
@@ -208,6 +210,24 @@ def test_plan_json_keeps_x_jaws(plan_path, tmp_path):
     arc_dicom = next(beams for beams, _ in from_dicom.values() if len(beams) == 3)
     assert torch.equal(BeamSequence.from_beams(arc_json).x_jaw_positions,
                        BeamSequence.from_beams(arc_dicom).x_jaw_positions)
+
+
+def test_export_plan_writes_y_jaws_to_asymy_and_x_jaws_to_asymx(plan_path, tmp_path):
+    """export_plan followed by fetch_plan_data gives back the jaws, each pair in its own device."""
+    plans = fetch_plan_data(plan_path)
+    seq = BeamSequence.from_beams(plans[next(k for k in plans if k.endswith("_1"))][0])
+    seq = replace(seq,
+                  jaw_positions=torch.tensor([[-11.0, 12.0], [-13.0, 14.0], [-15.0, 16.0]], dtype=torch.float64),
+                  x_jaw_positions=torch.tensor([[-21.0, 22.0], [-23.0, 24.0], [-25.0, 26.0]], dtype=torch.float64))
+    out = tmp_path / "exported.dcm"
+    export_plan([seq], plan_path, out, beam_number="1")
+
+    plans = fetch_plan_data(out)
+    back = BeamSequence.from_beams(plans[next(k for k in plans if k.endswith("_1"))][0])
+    # control point 1 holds no device positions in the template, so it inherits control point 0's
+    np.testing.assert_allclose(back.jaw_positions.numpy(), [[-11.0, 12.0], [-11.0, 12.0], [-15.0, 16.0]])
+    np.testing.assert_allclose(back.x_jaw_positions.numpy(), [[-21.0, 22.0], [-21.0, 22.0], [-25.0, 26.0]])
+    np.testing.assert_allclose(back.mus.numpy(), seq.mus.numpy())
 
 
 def test_static_field_delivers_its_meterset(plan_path):
