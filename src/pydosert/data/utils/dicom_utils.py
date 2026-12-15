@@ -81,17 +81,20 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
     Convert a pyconvert Plan (from RTPLAN or pyconvert's plan JSON) into per-control-point Beams.
 
     Each control point becomes a Beam: leaf_positions [N, 2] from MLCX, jaw_positions [2] from
-    the ASYMY (or Y) jaw, and mu the MU delivered on the way into that control point (zero at
-    the first), from pyconvert's normalised cumulative meterset weights.
+    the ASYMY (or Y) jaw, x_jaw_positions [2] from the ASYMX (or X) jaw (None for a beam
+    without one), and mu the MU delivered on the way into that control point (zero at the
+    first), from pyconvert's normalised cumulative meterset weights. A device omitted at a
+    control point keeps its previous position (pyconvert).
 
     Returns:
-        dict[str, tuple[list[Beam], int]]: Keyed by "{SOPInstanceUID}_{BeamNumber}", each value
+        dict[str, tuple[list[Beam], int]]: Keyed by "{SOPInstanceUID}_{BeamNumber}" (the beam's
+            1-based position when it has no BeamNumber, as in pyconvert's plan JSON), each value
             is the list of per control-point Beam objects and the planned number of fractions.
     """
     fractions = plan.plan_info.get("Fractions")
     number_of_fractions = int(fractions) if fractions is not None else 1
     parameters = {}
-    for plan_beam in plan.beam_sequence:
+    for index, plan_beam in enumerate(plan.beam_sequence):
         info = plan_beam.beam_info
         meterset = float(plan_beam.beam_meterset)
         iso_x, iso_y, iso_z = (float(v) for v in plan_beam.isocenter)
@@ -102,6 +105,7 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
             if not cp.is_active:
                 continue
             jaws = cp.get_asym_y() if cp.get_asym_y() is not None else cp.get_pos_data("Y")
+            x_jaws = cp.get_asym_x() if cp.get_asym_x() is not None else cp.get_pos_data("X")
             mu_value = meterset * float(cp.cumulative_meterset_weight)
             beam_data.append(Beam(
                 gantry_angle=math.radians(cp.gantry_angle),
@@ -110,13 +114,16 @@ def plan_to_beams(plan: Plan) -> dict[str, tuple[list[Beam], int]]:
                 mu=torch.from_numpy(np.array(mu_value - old_mu_value)),
                 leaf_positions=torch.from_numpy(np.asarray(cp.get_mlc_x(), dtype=np.float64)),
                 jaw_positions=torch.from_numpy(np.asarray(jaws, dtype=np.float64)),
+                x_jaw_positions=None if x_jaws is None else torch.from_numpy(np.asarray(x_jaws, dtype=np.float64)),
                 field_size=(400, 400),
                 sid=float(info["SourceAxisDistance"]),
                 iso_center=(iso_z, iso_y, iso_x),
             ))
             old_mu_value = mu_value
         if beam_data:
-            parameters[f"{plan.uid_set.sop_instance_uid}_{info['BeamNumber']}"] = (beam_data, number_of_fractions)
+            # pyconvert's plan JSON carries no BeamNumber: key those beams by their position instead
+            number = info["BeamNumber"] if info.get("BeamNumber") is not None else index + 1
+            parameters[f"{plan.uid_set.sop_instance_uid}_{number}"] = (beam_data, number_of_fractions)
     return parameters
 
 

@@ -233,9 +233,10 @@ def export_plan(treatment: OptimizationConfig, input_plan_path, output_plan_path
     ds = pydicom.dcmread(input_plan_path)
  
     # Remove batch dimension
-    leafs = treatment[0].leaf_positions  # (2, num_cp, num_leaves)
-    jaws = treatment[0].jaw_positions    # (2, num_cp)
-    mus = treatment[0].mus      # (num_cp,)
+    leafs = torch.as_tensor(treatment[0].leaf_positions).detach().cpu().numpy()  # (num_cp, num_leaves, 2)
+    jaws = treatment[0].jaw_positions    # (num_cp, 2), across the leaf rows (ASYMY)
+    x_jaws = treatment[0].x_jaw_positions  # (num_cp, 2) along leaf travel (ASYMX), or None
+    mus = torch.as_tensor(treatment[0].mus).detach().cpu().numpy()  # (num_cp,)
 
  
     num_cp = len(mus)
@@ -287,12 +288,11 @@ def export_plan(treatment: OptimizationConfig, input_plan_path, output_plan_path
                             mlc_positions = [float(x) for x in mlc_positions]
                             sequence.LeafJawPositions = mlc_positions
  
-                        elif sequence.RTBeamLimitingDeviceType == "ASYMX":
-                            jaw_positions = [
-                                float(jaws[index, 0]),
-                                float(jaws[index, 1])
-                            ]
-                            sequence.LeafJawPositions = jaw_positions
+                        elif sequence.RTBeamLimitingDeviceType in ("ASYMY", "Y"):
+                            sequence.LeafJawPositions = [float(jaws[index, 0]), float(jaws[index, 1])]
+
+                        elif sequence.RTBeamLimitingDeviceType in ("ASYMX", "X") and x_jaws is not None:
+                            sequence.LeafJawPositions = [float(x_jaws[index, 0]), float(x_jaws[index, 1])]
  
             break
  

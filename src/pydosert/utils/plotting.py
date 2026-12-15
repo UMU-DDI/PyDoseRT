@@ -943,12 +943,16 @@ def compute_fluence_maps(dose_engine, beam_sequence: BeamSequence, chunk_size=10
     dose_engine._initialize_layers(beam_sequence, False)
     leaf = beam_sequence.leaf_positions.unsqueeze(0)  # [1, G, N, 2]
     jaw = beam_sequence.jaw_positions.unsqueeze(0)     # [1, G, 2]
+    x_jaw = beam_sequence.x_jaw_positions
+    if x_jaw is not None:
+        x_jaw = x_jaw.unsqueeze(0)                     # [1, G, 2]
     collimator_angles = dose_engine.collimator_angles
     maps = []
     with torch.no_grad():
         for s in range(0, len(beam_sequence), chunk_size):
             e = min(s + chunk_size, len(beam_sequence))
-            fm = dose_engine.fluence_map_layer(leaf[:, s:e], jaw[:, s:e])
+            fm = dose_engine.fluence_map_layer(leaf[:, s:e], jaw[:, s:e],
+                                              None if x_jaw is None else x_jaw[:, s:e])
             if collimator_angles is not None and (collimator_angles[s:e] != 0.0).any():
                 fm = rotate_2d_images(fm, collimator_angles[s:e],
                                       device=dose_engine.device, dtype=dose_engine.dtype)

@@ -1,6 +1,8 @@
 """Loading and writing through pyconvert, on synthetic data (no DICOM cohort needed)."""
 
+import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).parent.parent.absolute()))
@@ -10,6 +12,7 @@ import pydicom
 import pytest
 import SimpleITK as sitk
 import torch
+from pyconvert.handlers.plan.plan_handler import Plan
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.sequence import Sequence
 from pydicom.uid import ExplicitVRLittleEndian, RTPlanStorage, generate_uid
@@ -17,7 +20,8 @@ from pydicom.uid import ExplicitVRLittleEndian, RTPlanStorage, generate_uid
 from pydosert.data import Beam, BeamSequence, Patient
 from pydosert.data.exporters import export_dose_dicom, export_nifti
 from pydosert.data.loaders import _build_patient, _pad_patient_to_cylinder, load_case
-from pydosert.data.utils.dicom_utils import fetch_plan_data, load_dose, match_structure_names
+from pydosert.data.utils.dicom_utils import fetch_plan_data, load_dose, match_structure_names, plan_to_beams
+from pydosert.utils.utils import export_plan
 
 N_LEAVES = 4
 ISO_XYZ = (10.0, -20.0, 30.0)
@@ -32,7 +36,8 @@ def _device(device_type: str, positions: list[float]) -> Dataset:
     return ds
 
 
-def _control_point(index: int, gantry: float, weight: float, leaves: list[float] | None) -> Dataset:
+def _control_point(index: int, gantry: float, weight: float, leaves: list[float] | None,
+                   x_jaw: tuple[str, list[float]] | None = ("ASYMX", [-50.0, 50.0])) -> Dataset:
     cp = Dataset()
     cp.ControlPointIndex = index
     cp.GantryAngle = gantry
@@ -44,11 +49,10 @@ def _control_point(index: int, gantry: float, weight: float, leaves: list[float]
         cp.IsocenterPosition = list(ISO_XYZ)
         cp.NominalBeamEnergy = 6
     if leaves is not None:
-        cp.BeamLimitingDevicePositionSequence = Sequence([
-            _device("ASYMX", [-50.0, 50.0]),
-            _device("ASYMY", [-40.0, 45.0]),
-            _device("MLCX", leaves),
-        ])
+        devices = [_device("ASYMY", [-40.0, 45.0]), _device("MLCX", leaves)]
+        if x_jaw is not None:
+            devices.insert(0, _device(*x_jaw))
+        cp.BeamLimitingDevicePositionSequence = Sequence(devices)
     return cp
 
 
@@ -83,13 +87,16 @@ def plan_path(tmp_path: Path) -> Path:
     arc = _beam(1, [
         _control_point(0, 0.0, 0.0, [-5.0, -6.0, -7.0, -8.0, 5.0, 6.0, 7.0, 8.0]),
         _control_point(1, 10.0, 0.25, None),
-        _control_point(2, 20.0, 1.0, [-1.0, -2.0, -3.0, -4.0, 1.0, 2.0, 3.0, 4.0]),
+        _control_point(2, 20.0, 1.0, [-1.0, -2.0, -3.0, -4.0, 1.0, 2.0, 3.0, 4.0], ("ASYMX", [-30.0, 40.0])),
     ])
     static = _beam(2, [
         _control_point(0, 90.0, 0.0, [-9.0] * N_LEAVES + [9.0] * N_LEAVES),
         _control_point(1, 90.0, 1.0, None),
     ])
+    return _write_plan(tmp_path / "rtplan.dcm", [arc, static])
 
+
+def _write_plan(path: Path, beams: list[Dataset]) -> Path:
     meta = FileMetaDataset()
     meta.MediaStorageSOPClassUID = RTPlanStorage
     meta.MediaStorageSOPInstanceUID = generate_uid()
@@ -111,9 +118,9 @@ def plan_path(tmp_path: Path) -> Path:
     group = Dataset()
     group.FractionGroupNumber = 1
     group.NumberOfFractionsPlanned = FRACTIONS
-    group.NumberOfBeams = 2
+    group.NumberOfBeams = len(beams)
     refs = []
-    for number in (1, 2):
+    for number in range(1, len(beams) + 1):
         ref = Dataset()
         ref.ReferencedBeamNumber = number
         ref.BeamMeterset = METERSET
@@ -121,17 +128,16 @@ def plan_path(tmp_path: Path) -> Path:
     group.ReferencedBeamSequence = Sequence(refs)
     ds.FractionGroupSequence = Sequence([group])
     setups = []
-    for number in (1, 2):
+    for number in range(1, len(beams) + 1):
         setup = Dataset()
         setup.PatientSetupNumber = number
         setup.PatientPosition = "HFS"
         setups.append(setup)
     ds.PatientSetupSequence = Sequence(setups)
-    ds.BeamSequence = Sequence([arc, static])
+    ds.BeamSequence = Sequence(beams)
     for beam in ds.BeamSequence:
         beam.ReferencedPatientSetupNumber = beam.BeamNumber
 
-    path = tmp_path / "rtplan.dcm"
     ds.save_as(path, enforce_file_format=True)
     return path
 
@@ -175,8 +181,55 @@ def test_fetch_plan_data_arc(plan_path):
     np.testing.assert_allclose(seq.leaf_positions[0, :, 0].numpy(), [-5.0, -6.0, -7.0, -8.0])
     np.testing.assert_allclose(seq.leaf_positions[1].numpy(), seq.leaf_positions[0].numpy())   # inherited
     np.testing.assert_allclose(seq.jaw_positions.numpy(), [[-40.0, 45.0]] * 3)
+    np.testing.assert_allclose(seq.x_jaw_positions.numpy(), [[-50.0, 50.0], [-50.0, 50.0], [-30.0, 40.0]])
+    np.testing.assert_allclose(seq.to_delivery().x_jaw_positions.numpy(), [[-50.0, 50.0], [-40.0, 45.0]])
     assert seq.iso_center == ISO_XYZ[::-1]
     assert seq.sid == 1000.0
+
+
+def test_fetch_plan_data_x_jaws_named_x_or_absent(tmp_path):
+    """Symmetric-type "X" jaws are read as ASYMX; a beam without X jaws has x_jaw_positions None."""
+    leaves = [-5.0] * N_LEAVES + [5.0] * N_LEAVES
+    named_x = _beam(1, [_control_point(0, 0.0, 0.0, leaves, ("X", [-60.0, 70.0])),
+                        _control_point(1, 10.0, 1.0, None)])
+    without = _beam(2, [_control_point(0, 0.0, 0.0, leaves, None),
+                        _control_point(1, 10.0, 1.0, None)])
+    plans = fetch_plan_data(_write_plan(tmp_path / "rtplan.dcm", [named_x, without]))
+    seq_x = BeamSequence.from_beams(plans[next(k for k in plans if k.endswith("_1"))][0])
+    seq_none = BeamSequence.from_beams(plans[next(k for k in plans if k.endswith("_2"))][0])
+    np.testing.assert_allclose(seq_x.x_jaw_positions.numpy(), [[-60.0, 70.0]] * 2)
+    assert seq_none.x_jaw_positions is None
+    np.testing.assert_allclose(seq_none.jaw_positions.numpy(), [[-40.0, 45.0]] * 2)
+
+
+def test_plan_json_keeps_x_jaws(plan_path, tmp_path):
+    """The Case path (pyconvert plan JSON, as load_case reads it) gives the same X jaws as the RTPLAN."""
+    (plan,) = Plan.from_dicom(plan_path.parent)
+    plan.save_json(tmp_path / "json")
+    from_json = plan_to_beams(Plan.from_json(tmp_path / "json" / "plan.json"))
+    from_dicom = fetch_plan_data(plan_path)
+    arc_json = next(beams for beams, _ in from_json.values() if len(beams) == 3)
+    arc_dicom = next(beams for beams, _ in from_dicom.values() if len(beams) == 3)
+    assert torch.equal(BeamSequence.from_beams(arc_json).x_jaw_positions,
+                       BeamSequence.from_beams(arc_dicom).x_jaw_positions)
+
+
+def test_export_plan_writes_y_jaws_to_asymy_and_x_jaws_to_asymx(plan_path, tmp_path):
+    """export_plan followed by fetch_plan_data gives back the jaws, each pair in its own device."""
+    plans = fetch_plan_data(plan_path)
+    seq = BeamSequence.from_beams(plans[next(k for k in plans if k.endswith("_1"))][0])
+    seq = replace(seq,
+                  jaw_positions=torch.tensor([[-11.0, 12.0], [-13.0, 14.0], [-15.0, 16.0]], dtype=torch.float64),
+                  x_jaw_positions=torch.tensor([[-21.0, 22.0], [-23.0, 24.0], [-25.0, 26.0]], dtype=torch.float64))
+    out = tmp_path / "exported.dcm"
+    export_plan([seq], plan_path, out, beam_number="1")
+
+    plans = fetch_plan_data(out)
+    back = BeamSequence.from_beams(plans[next(k for k in plans if k.endswith("_1"))][0])
+    # control point 1 holds no device positions in the template, so it inherits control point 0's
+    np.testing.assert_allclose(back.jaw_positions.numpy(), [[-11.0, 12.0], [-11.0, 12.0], [-15.0, 16.0]])
+    np.testing.assert_allclose(back.x_jaw_positions.numpy(), [[-21.0, 22.0], [-21.0, 22.0], [-25.0, 26.0]])
+    np.testing.assert_allclose(back.mus.numpy(), seq.mus.numpy())
 
 
 def test_static_field_delivers_its_meterset(plan_path):
@@ -354,3 +407,20 @@ def test_build_patient_drops_unrelated_and_duplicate_doses(patient, plan_path, t
     )
     assert len(seqs) == 2
     np.testing.assert_allclose(built.dose.numpy(), patient.dose.numpy(), atol=1e-3)
+
+
+def test_plan_json_loads_every_beam(plan_path, tmp_path):
+    """A plan JSON without BeamNumber (as in the converted cohorts) still loads every beam."""
+    (plan,) = Plan.from_dicom(plan_path.parent)
+    plan.save_json(tmp_path / "json")
+    plan_dict = json.loads((tmp_path / "json" / "plan.json").read_text())
+    for beam in plan_dict["BeamSequence"]:
+        beam.pop("BeamNumber", None)
+    from_json = Plan.from_json(plan_dict=plan_dict)
+    assert all(b.beam_info.get("BeamNumber") is None for b in from_json.beam_sequence)
+    plans = plan_to_beams(from_json)
+    assert len(plans) == 2
+    seqs = sorted((BeamSequence.from_beams(beams) for beams, _ in plans.values()), key=len)
+    assert [len(s) for s in seqs] == [2, 3]
+    np.testing.assert_allclose(seqs[0].mus.numpy(), [0.0, METERSET])
+    np.testing.assert_allclose(seqs[1].mus.numpy(), [0.0, 0.25 * METERSET, 0.75 * METERSET])

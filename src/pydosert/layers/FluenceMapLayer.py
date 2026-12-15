@@ -207,14 +207,20 @@ class FluenceMapLayer(nn.Module):
 
     def forward(
         self, leaf_positions: torch.Tensor, 
-        jaw_positions: torch.Tensor = None
+        jaw_positions: torch.Tensor = None,
+        x_jaw_positions: torch.Tensor = None,
     ) -> torch.Tensor:
         """
         Computes the fluence map from leaf and jaw positions.
 
         Args:
             leaf_positions (torch.Tensor): Tensor of leaf positions of shape [B, G, N, 2].
-            jaw_positions (torch.Tensor): Tensor of jaw positions of shape [B, G, 2].
+            jaw_positions (torch.Tensor): Tensor of jaw positions of shape [B, G, 2], across the
+                leaf rows (along H).
+            x_jaw_positions (torch.Tensor, optional): Tensor of jaw positions of shape [B, G, 2]
+                along leaf travel (along W). Outside their opening the fluence is blocked as
+                outside the other jaws, so closed-leaf transmission passes only inside it.
+                None (default) leaves the field along W to the leaves alone.
 
         Returns:
             torch.Tensor: Fluence map tensor of shape [B*G, H, W].
@@ -268,28 +274,28 @@ class FluenceMapLayer(nn.Module):
 
             mask *= jaw_mask
 
+        # ── X-jaw aperture mask (along leaf travel) ──────────────────────────────
+        if x_jaw_positions is not None:
+            x_jaw_positions = x_jaw_positions.reshape(B * G, 2)  # [B*G, 2]
+            x_jaw_mask = fractional_box_overlap(d[:, :, 0], x_jaw_positions[:, 0:1], x_jaw_positions[:, 1:2],
+                                                pixel_size=self.pixel_size_mm)  # [B*G, W]
+            mask *= x_jaw_mask.view(B * G, W, 1, 1)
+
         # aperture: [B*G, W, H, 1] → [B*G, 1, H, W]
         aperture = mask.permute(0, 3, 2, 1)
 
-        # ── Estimate field sizes for OF / Sc ─────────────────────────────────────
+        # ── Estimate field sizes for OF / Sc from the aperture's projected profiles ──
+        # The aperture already holds the jaws, so for a rectangular field these are its
+        # width along leaf travel (W) and its height across the rows (H): the nominal
+        # field sizes the output-factor table is commissioned against.
         need_field_size = self.use_output_factor or self.use_sc_model
         if need_field_size:
-            # X field size comes from the aperture projected onto W (dim=3). Only the
-            # Y jaws are modelled, for every machine, so the MLC opening is the only X
-            # information: exact where the MLC defines X (e.g. Elekta Agility), an
-            # approximation where X jaws sit outside the MLC opening.
             field_size_x_mm = estimate_field_size_1d(
                 aperture.mean(dim=2).squeeze(1), self.pixel_size_mm
             )
-            if jaw_positions is not None:
-                # Y (jaw) field size from jaw_mask [B*G, W, H, 1] averaged over W (dim=1)
-                field_size_y_mm = estimate_field_size_1d(
-                    jaw_mask.mean(dim=1).squeeze(2), self.pixel_size_mm
-                )
-            else:
-                field_size_y_mm = estimate_field_size_1d(
-                    aperture.mean(dim=3).squeeze(1), self.pixel_size_mm
-                )
+            field_size_y_mm = estimate_field_size_1d(
+                aperture.mean(dim=3).squeeze(1), self.pixel_size_mm
+            )
 
         # ════════════════════════════════════════════════════════════════════════
         # Physics pipeline
