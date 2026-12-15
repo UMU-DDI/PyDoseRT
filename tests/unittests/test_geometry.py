@@ -80,17 +80,41 @@ class TestProjections:
         # Should have no overlap (0.0)
         assert overlap.item() == pytest.approx(0.0, abs=0.01)
     
-    @pytest.mark.xfail
-    def test_fractional_box_overlap_partial(self):
-        """Test fractional overlap with partial overlap"""
-        d = torch.tensor([0.0])  # Bin center at 0
-        left = torch.tensor([0.0])  # Left edge at center
-        right = torch.tensor([1.0])  # Right edge to the right
+    def test_fractional_box_overlap_edge_at_pixel_centre_is_half(self):
+        """A leaf edge through a pixel centre covers exactly half the pixel, on either side
+        (regression: the aperture used to be widened by half a pixel per side)."""
+        d = torch.tensor([0.0])
+        assert fractional_box_overlap(d, torch.tensor([0.0]), torch.tensor([5.0])).item() == 0.5
+        assert fractional_box_overlap(d, torch.tensor([-5.0]), torch.tensor([0.0])).item() == 0.5
 
-        overlap = fractional_box_overlap(d, left, right, sharpness=None)
+    def test_fractional_box_overlap_is_the_exact_area(self):
+        """Partial coverage is the covered length over the pixel size, for any pixel size."""
+        d = torch.tensor([0.0, 2.0, 4.0])
+        overlap = fractional_box_overlap(d, torch.tensor([0.5]), torch.tensor([4.5]), pixel_size=2.0)
+        torch.testing.assert_close(overlap, torch.tensor([0.25, 1.0, 0.75]))
 
-        # Should have partial overlap (approximately 0.5)
-        assert 0.3 < overlap.item() < 0.7  # Rough range for partial overlap
+    def test_fractional_box_overlap_closed_aperture_is_min_value(self):
+        """Closed leaves (left == right) transmit only min_value, at the closing position
+        too (regression: a closed pair used to leak a one-pixel crack)."""
+        d = torch.arange(-3.5, 4.0, 1.0)
+        for edge in (0.0, 0.5, 0.25):
+            overlap = fractional_box_overlap(d, torch.tensor([edge]), torch.tensor([edge]),
+                                             min_value=0.005)
+            assert torch.all(overlap == 0.005)
+
+    def test_fractional_box_overlap_integral_is_aperture_width(self):
+        """Summed over pixels, the overlap is the open width in pixels: no systematic widening."""
+        d = torch.arange(-49.5, 50.0, 1.0)
+        for left, right in ((-10.0, 10.0), (-3.3, 7.8), (0.2, 0.7)):
+            total = fractional_box_overlap(d, torch.tensor([left]), torch.tensor([right])).sum()
+            assert total.item() == pytest.approx(right - left, abs=1e-5)
+
+    def test_fractional_box_overlap_gradient_is_minus_one_over_pixel(self):
+        """Moving the left edge inside a pixel changes its coverage at -1/pixel_size."""
+        d = torch.tensor([0.0])
+        left = torch.tensor([0.3], requires_grad=True)
+        fractional_box_overlap(d, left, torch.tensor([5.0]), pixel_size=2.0).sum().backward()
+        assert left.grad.item() == pytest.approx(-0.5)
 
     def test_fractional_box_overlap_gradients(self):
         """Test that gradients flow through fractional_box_overlap"""
@@ -302,3 +326,43 @@ class TestRotations:
             rotated = rotate_2d_images(images, angles_rad, default_device, dtype)
 
             assert rotated.dtype == dtype, f"Expected dtype {dtype}, got {rotated.dtype}"
+
+class TestGeometryDtype:
+    """Angles and sampling grids never drop below float32, whatever the dose dtype."""
+
+    def test_geometry_dtype_promotes_half_and_keeps_double(self):
+        from pydosert.geometry.rotations import geometry_dtype
+        assert geometry_dtype(torch.float16) == torch.float32
+        assert geometry_dtype(torch.bfloat16) == torch.float32
+        assert geometry_dtype(torch.float32) == torch.float32
+        assert geometry_dtype(torch.float64) == torch.float64
+
+    def test_half_precision_sequence_keeps_float32_angles(self):
+        from pydosert.data import BeamSequence
+        seq = BeamSequence.create(gantry_angles_deg=[270.0, 345.0], number_of_leaf_pairs=4,
+                                  field_size=(20, 20), iso_center=(0.0, 0.0, 0.0),
+                                  collimator_angles_deg=[15.0, 345.0], dtype=torch.float16,
+                                  device="cpu")
+        assert seq.leaf_positions.dtype == torch.float16
+        for s in (seq, seq.to(torch.bfloat16)):
+            assert s.gantry_angles.dtype == torch.float32
+            assert s.collimator_angles.dtype == torch.float32
+            assert torch.rad2deg(s.gantry_angles[0]).item() == pytest.approx(270.0, abs=1e-4)
+
+    def test_rotation_grids_stay_float32_for_half_inputs(self):
+        from pydosert.geometry.rotations import build_rotation_grids
+        angles = torch.tensor([math.radians(270.0)])
+        g16 = build_rotation_grids((1, 1, 32, 8, 32), angles, "cpu", torch.float16)
+        g32 = build_rotation_grids((1, 1, 32, 8, 32), angles, "cpu", torch.float32)
+        assert g16.dtype == torch.float32
+        torch.testing.assert_close(g16, g32, rtol=0, atol=0)
+
+    def test_rotate_2d_images_half_input_matches_float32(self):
+        """The half image is sampled on the float32 grid: only the image rounding remains."""
+        torch.manual_seed(0)
+        img = torch.rand(2, 40, 40)
+        angles = torch.tensor([math.radians(345.0), math.radians(15.0)])
+        ref = rotate_2d_images(img, angles, "cpu", torch.float32)
+        half = rotate_2d_images(img.half(), angles, "cpu", torch.float16)
+        assert half.dtype == torch.float32
+        assert float((half - ref).abs().max()) < 1e-3

@@ -111,15 +111,34 @@ class PencilDepthEngine(DoseEngine):
         self._node_kernel_cache = (nodes, kernels)
         return self._node_kernel_cache
 
+    def _remainder_excluded(self, in_field: torch.Tensor, depths: torch.Tensor) -> torch.Tensor:
+        """Pencils that do NOT take the central-axis kernel: the in-field ones, and any
+        pencil whose own depth is below ``depth_threshold_mm``.
+
+        The in-field branch gives a pencil the kernel at its own depth, which is zero
+        below the threshold, i.e. in the air ahead of the skin. The remainder branch
+        used the central-axis kernel for every other pencil, so an air pencil just
+        under the in-field threshold deposited dose while one just above it deposited
+        none -- a jump wherever a pencil crossed the threshold (float16 rounding was
+        enough). Excluding shallow pencils makes both branches zero there. Deeper
+        pencils keep the central-axis kernel, as before.
+        """
+        thr = float(getattr(self, "depth_threshold_mm", 0.0))
+        if thr <= 0.0:
+            return in_field
+        return in_field | (depths < thr).unsqueeze(-1)
+
     def _bev_dose(self, fluence_maps: torch.Tensor, kernels: torch.Tensor,
                   central_depths: torch.Tensor, density_image: torch.Tensor,
                   rotation_layer: nn.Module, keep_fluence: bool = False):
         """``DoseEngine._bev_dose`` with the in-field fluence convolved per pencil depth."""
+        contamination = self.machine_config.electron_contamination is not None
         with torch.no_grad():
             depths = PencilDepthLayer(
                 self.dose_grid_shape, self.iso_center, self.dose_grid_spacing,
                 rotation_layer.rot_angles_rad, device=self.device,
-                dtype=self.dtype)(density_image)                     # [B*G, D, H, W]
+                dtype=self.dtype)(density_image, return_tissue=contamination)
+            depths, tissue = depths if contamination else (depths, None)  # [B*G, D, H, W]
         fluence = self.fluence_volume_layer(fluence_maps)
         kept = fluence if keep_fluence else None
         # In-field fluence gets its own per-pencil depth. The remainder -- MLC
@@ -135,11 +154,12 @@ class PencilDepthEngine(DoseEngine):
         # own support -- and a VMAT aperture plus halo is a fraction of the patient
         # cross-section every transform otherwise spans.
         box = self._in_field_box(in_field, node_kernels.shape[-2:])
-        remainder = fluence.masked_fill(in_field, 0)
-        del in_field
+        remainder = fluence.masked_fill(self._remainder_excluded(in_field, depths), 0)
         if box is not None:
             h0, h1, w0, w1 = box
-            primary = fluence[:, :, h0:h1, w0:w1] - remainder[:, :, h0:h1, w0:w1]
+            # in-field fluence only: shallow out-of-field pencils are dropped, not moved here
+            primary = fluence[:, :, h0:h1, w0:w1] * in_field[:, :, h0:h1, w0:w1]
+        del in_field
         del fluence                     # freed here unless keep_fluence holds it
         dose = self.beam_wise_conv_layer(remainder, kernels)
         del remainder
@@ -149,6 +169,12 @@ class PencilDepthEngine(DoseEngine):
             del primary
             dose[:, :, h0:h1, w0:w1] += part.to(dose.dtype)
             del part
-        if self.machine_config.electron_contamination is not None:
-            dose = self._add_electron_contamination(dose, fluence_maps, depths)
+        if contamination:
+            # The term's (d > 0) step was meant to vanish in front of the skin, but air
+            # voxels touching the skin carry a small interpolated depth, so they got
+            # contamination dose, switched on or off by rounding (float16). Gating by
+            # the voxel's own density makes it zero in air at any precision; inside the
+            # patient every voxel is tissue and nothing changes.
+            dose = self._add_electron_contamination(
+                dose, fluence_maps, depths.masked_fill(~tissue, 0))
         return dose, kept

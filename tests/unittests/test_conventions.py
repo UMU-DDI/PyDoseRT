@@ -51,6 +51,7 @@ def _dose(angles_deg, device, dtype=torch.float32) -> torch.Tensor:
         field_size=(100, 100),
         iso_center=ISO_MM,
         sid=1000.0,
+        open_field_size=40.0,
         device=device,
         dtype=dtype,
     )

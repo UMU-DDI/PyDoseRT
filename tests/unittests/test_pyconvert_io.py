@@ -16,7 +16,7 @@ from pydicom.uid import ExplicitVRLittleEndian, RTPlanStorage, generate_uid
 
 from pydosert.data import Beam, BeamSequence, Patient
 from pydosert.data.exporters import export_dose_dicom, export_nifti
-from pydosert.data.loaders import _pad_patient_to_cylinder, load_case
+from pydosert.data.loaders import _build_patient, _pad_patient_to_cylinder, load_case
 from pydosert.data.utils.dicom_utils import fetch_plan_data, load_dose, match_structure_names
 
 N_LEAVES = 4
@@ -155,6 +155,8 @@ def test_match_structure_names():
         "Bladder": "Blase",       # synonym, matched case-insensitively
         "ptv": "PTV_Prostata",    # substring, first match
     }
+    # an exact name wins over an earlier ROI that only contains it
+    assert match_structure_names(["Rectum"], ["Rectum_W", "Rectum"]) == {"Rectum": "Rectum"}
 
 
 def test_fetch_plan_data_arc(plan_path):
@@ -219,3 +221,136 @@ def test_padding_keeps_isocentre_in_place(patient):
     before = np.add(patient.origin, seq.iso_center)
     after = np.add(padded.origin, padded_seq.iso_center)
     np.testing.assert_allclose(after, before)
+
+
+def _add_referenced_beam(dose_path: Path, beam_number: int, summation_type: str) -> None:
+    ds = pydicom.dcmread(dose_path)
+    ds.DoseSummationType = summation_type
+    ref_beam = Dataset()
+    ref_beam.ReferencedBeamNumber = beam_number
+    ref_fg = Dataset()
+    ref_fg.ReferencedFractionGroupNumber = 1
+    ref_fg.ReferencedBeamSequence = Sequence([ref_beam])
+    ds.ReferencedRTPlanSequence[0].ReferencedFractionGroupSequence = Sequence([ref_fg])
+    ds.save_as(dose_path)
+
+
+def test_load_dose_plan_summation_ignores_referenced_beam_number(patient, plan_path, tmp_path):
+    dose_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "plan_dose")
+    _add_referenced_beam(dose_path, beam_number=2, summation_type="PLAN")
+
+    _, name = load_dose(dose_path)
+    assert name == str(pydicom.dcmread(plan_path).SOPInstanceUID)
+
+
+def test_load_dose_beam_summation_keeps_beam_number(patient, plan_path, tmp_path):
+    dose_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "beam_dose")
+    _add_referenced_beam(dose_path, beam_number=2, summation_type="BEAM")
+
+    _, name = load_dose(dose_path)
+    assert name == f"{pydicom.dcmread(plan_path).SOPInstanceUID}_2"
+
+
+def test_build_patient_multi_arc_with_plan_dose_keeps_all_arcs(patient, plan_path, tmp_path):
+    dose_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "plan_dose")
+    _add_referenced_beam(dose_path, beam_number=2, summation_type="PLAN")
+    dose_img, plan_ref = load_dose(dose_path)
+    plans = fetch_plan_data(plan_path)
+    ct_img = sitk.GetImageFromArray(patient._ct_tensor.numpy())
+    ct_img.SetSpacing(patient.resolution[::-1])
+    ct_img.SetOrigin(patient.origin[::-1])
+
+    _, seqs = _build_patient(
+        ct_img, {}, {plan_ref: dose_img}, plans,
+        use_delivery=False, new_spacing=patient.resolution,
+        crop_volume=False, pad_to_cylinder=False, device="cpu", dtype=torch.float32,
+    )
+    assert len(seqs) == 2
+
+
+def test_build_patient_multi_beam_doses_keeps_all_arcs_and_sums_dose(patient, plan_path, tmp_path):
+    d1_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "beam1")
+    d2_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "beam2")
+    _add_referenced_beam(d1_path, beam_number=1, summation_type="BEAM")
+    _add_referenced_beam(d2_path, beam_number=2, summation_type="BEAM")
+
+    d1_img, ref1 = load_dose(d1_path)
+    d2_img, ref2 = load_dose(d2_path)
+    plans = fetch_plan_data(plan_path)
+    ct_img = sitk.GetImageFromArray(patient._ct_tensor.numpy())
+    ct_img.SetSpacing(patient.resolution[::-1])
+    ct_img.SetOrigin(patient.origin[::-1])
+
+    built, seqs = _build_patient(
+        ct_img, {}, {ref1: d1_img, ref2: d2_img}, plans,
+        use_delivery=False, new_spacing=patient.resolution,
+        crop_volume=False, pad_to_cylinder=False, device="cpu", dtype=torch.float32,
+    )
+    assert len(seqs) == 2
+    np.testing.assert_allclose(built.dose.numpy(), patient.dose.numpy() * 2, atol=1e-3)
+
+
+def test_build_patient_single_beam_dose_filters_to_matching_arc(patient, plan_path, tmp_path):
+    d2_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "beam2")
+    _add_referenced_beam(d2_path, beam_number=2, summation_type="BEAM")
+
+    d2_img, ref2 = load_dose(d2_path)
+    plans = fetch_plan_data(plan_path)
+    ct_img = sitk.GetImageFromArray(patient._ct_tensor.numpy())
+    ct_img.SetSpacing(patient.resolution[::-1])
+    ct_img.SetOrigin(patient.origin[::-1])
+
+    _, seqs = _build_patient(
+        ct_img, {}, {ref2: d2_img}, plans,
+        use_delivery=False, new_spacing=patient.resolution,
+        crop_volume=False, pad_to_cylinder=False, device="cpu", dtype=torch.float32,
+    )
+    assert len(seqs) == 1
+    assert len(seqs[0].mus) == 2  # static field (beam 2) has 2 control points vs 3 for dynamic arc 1
+
+
+def test_build_patient_plan_dose_filters_to_matching_plan_uid(patient, plan_path, tmp_path):
+    dose_path = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "plan_dose")
+    _add_referenced_beam(dose_path, beam_number=2, summation_type="PLAN")
+    dose_img, plan_ref = load_dose(dose_path)
+
+    plans = fetch_plan_data(plan_path)
+    # Add an unrelated plan with a different UID and different fraction count
+    first_beams, _ = next(iter(plans.values()))
+    plans["1.2.3.4.5.9999_1"] = (first_beams, 5)
+
+    ct_img = sitk.GetImageFromArray(patient._ct_tensor.numpy())
+    ct_img.SetSpacing(patient.resolution[::-1])
+    ct_img.SetOrigin(patient.origin[::-1])
+
+    built, seqs = _build_patient(
+        ct_img, {}, {plan_ref: dose_img}, plans,
+        use_delivery=False, new_spacing=patient.resolution,
+        crop_volume=False, pad_to_cylinder=False, device="cpu", dtype=torch.float32,
+    )
+    assert len(seqs) == 2
+    assert built.number_of_fractions == FRACTIONS
+
+
+def test_build_patient_drops_unrelated_and_duplicate_doses(patient, plan_path, tmp_path):
+    """Only doses of the selected plan are summed, and a plan-level dose wins over the
+    beam-level doses of the same plan (both present would double count)."""
+    plan_dose = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "plan")
+    beam_dose = export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "beam1")
+    _add_referenced_beam(plan_dose, beam_number=1, summation_type="PLAN")
+    _add_referenced_beam(beam_dose, beam_number=1, summation_type="BEAM")
+    plan_img, plan_ref = load_dose(plan_dose)
+    beam_img, beam_ref = load_dose(beam_dose)
+    other_img, _ = load_dose(export_dose_dicom(patient.dose, patient, plan_path, tmp_path / "other"))
+    doses = {plan_ref: plan_img, beam_ref: beam_img, "1.2.3.4.5.9999": other_img}
+
+    ct_img = sitk.GetImageFromArray(patient._ct_tensor.numpy())
+    ct_img.SetSpacing(patient.resolution[::-1])
+    ct_img.SetOrigin(patient.origin[::-1])
+    built, seqs = _build_patient(
+        ct_img, {}, doses, fetch_plan_data(plan_path),
+        use_delivery=False, new_spacing=patient.resolution,
+        crop_volume=False, pad_to_cylinder=False, device="cpu", dtype=torch.float32,
+    )
+    assert len(seqs) == 2
+    np.testing.assert_allclose(built.dose.numpy(), patient.dose.numpy(), atol=1e-3)

@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from pydosert.data import MachineConfig
-from pydosert.geometry.rotations import build_rotation_grids
+from pydosert.geometry.rotations import build_rotation_grids, geometry_dtype
 
 class BeamRotationLayer(nn.Module):
     """
@@ -69,7 +69,9 @@ class BeamRotationLayer(nn.Module):
         self.resolution = resolution
         self.verbose = verbose
 
-        self.rot_angles_rad = gantry_angles.to(dtype=self.dtype, device=self.device)        
+        # Angles and grid stay >= float32 whatever the dose dtype (see geometry_dtype):
+        # a float16 270 deg gantry angle is 269.92 deg.
+        self.rot_angles_rad = gantry_angles.to(dtype=geometry_dtype(self.dtype), device=self.device)
         self.rot_grid = build_rotation_grids(
             (1, self.rot_angles_rad.shape[0], self.ct_array_shape[1], self.ct_array_shape[0], self.ct_array_shape[2]),
             self.rot_angles_rad,
@@ -101,8 +103,10 @@ class BeamRotationLayer(nn.Module):
         rot_grid = rot_grid.reshape(B*G*H, D, W, 2)                # [B*G*H, D, W, 2]
         
         
-        # Rotate
-        accumulated_dose = F.grid_sample(accumulated_dose, rot_grid,
+        # Rotate. Sampled at the grid's precision (>= float32), which autocast does
+        # anyway; the result is in that dtype too, so the beam sum that follows is not
+        # in half precision.
+        accumulated_dose = F.grid_sample(accumulated_dose.to(rot_grid.dtype), rot_grid,
                                     mode="bilinear",
                                     padding_mode="zeros",
                                     align_corners=False)    # [B*G*H, 1, D, W]

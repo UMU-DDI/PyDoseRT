@@ -24,6 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from pydosert.data import MachineConfig
+from pydosert.geometry.rotations import geometry_dtype
 
 
 class FluenceVolumeLayer(nn.Module):
@@ -101,9 +102,13 @@ class FluenceVolumeLayer(nn.Module):
         # Precompute depths [D]
         # -----------------------------
         # depth coordinate is along the second axis (D)
+        # Sampling grids and inverse-square factors stay >= float32 whatever the
+        # fluence dtype: float16 normalised coordinates near 1 step by ~0.1 pixel
+        # of a 400-pixel map (see geometry_dtype).
+        gdt = geometry_dtype(self.dtype)
         depths = (
             self.SID - iso_center[1]
-            + (torch.arange(D, dtype=self.dtype, device=self.device)) * self.resolution[1]
+            + (torch.arange(D, dtype=gdt, device=self.device)) * self.resolution[1]
         )  # [D], in mm
 
         # -----------------------------
@@ -111,10 +116,10 @@ class FluenceVolumeLayer(nn.Module):
         # -----------------------------
         # H: "vertical" axis, W: "horizontal" axis in CT indexing (H, D, W)
         hs = (
-            torch.arange(H, dtype=self.dtype, device=self.device)
+            torch.arange(H, dtype=gdt, device=self.device)
         ) * self.resolution[0] - iso_center[0]  # [H]
         ws = (
-            torch.arange(W, dtype=self.dtype, device=self.device)
+            torch.arange(W, dtype=gdt, device=self.device)
         ) * self.resolution[2] - iso_center[2]  # [W]
 
         # Meshgrid in (W, H) order to match later indexing self.sampling_grids[d][w, h, :]
@@ -154,7 +159,7 @@ class FluenceVolumeLayer(nn.Module):
 
         if self.verbose:
             total_elems = sampling_grids.numel()
-            mem_mb = total_elems * torch.finfo(self.dtype).bits / 8 / 1024**2
+            mem_mb = total_elems * sampling_grids.element_size() / 1024**2
             print(
                 f"[FluenceVolumeLayer] Precomputed sampling_grids with shape {sampling_grids.shape}, "
                 f"~{mem_mb:.1f} MB on {self.device}"
@@ -180,7 +185,10 @@ class FluenceVolumeLayer(nn.Module):
             where cropped_H and cropped_W follow from bbox, and D from planes.
         """
         B = fluence_map.shape[0]
-        fluence_map = fluence_map.unsqueeze(1)
+        out_dtype = fluence_map.dtype
+        # sample on the (>= float32) grid instead of rounding it to a half-precision
+        # map's dtype; only the 2D map is upcast, each plane group is cast back
+        fluence_map = fluence_map.unsqueeze(1).to(self.sampling_grids.dtype)
         H, D, W = self.ct_array_shape
         h_min_idx, h_max_idx, w_min_idx, w_max_idx = bbox
         h_min_idx = 0 if h_min_idx is None else h_min_idx
@@ -196,7 +204,7 @@ class FluenceVolumeLayer(nn.Module):
             d1 = min(d_end, d0 + self.PLANE_GROUP)
             grid = self.sampling_grids[d0:d1, w_min_idx : w_max_idx + 1, h_min_idx : h_max_idx + 1, :]
             P, Wc, Hc, _ = grid.shape
-            grid = grid.reshape(1, P * Wc, Hc, 2).expand(B, -1, -1, -1).to(fluence_map.dtype)
+            grid = grid.reshape(1, P * Wc, Hc, 2).expand(B, -1, -1, -1)
             sampled = F.grid_sample(
                 fluence_map,
                 grid,
@@ -205,7 +213,7 @@ class FluenceVolumeLayer(nn.Module):
                 align_corners=False,
             )  # [B*G,1,P*cropped_W,cropped_H]
             corr = self.profile_corrections[d0:d1].view(1, P, 1, 1).to(sampled.dtype)
-            groups.append(sampled.view(B, P, Wc, Hc) * corr)
+            groups.append((sampled.view(B, P, Wc, Hc) * corr).to(out_dtype))
         volume_grid = torch.cat(groups, dim=1).unsqueeze(-1)  # [B*G,D,cropped_W,cropped_H,1]
         del sampled, fluence_map, grid, corr, groups
 

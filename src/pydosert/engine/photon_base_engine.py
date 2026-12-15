@@ -580,28 +580,9 @@ class PhotonBaseEngine(nn.Module):
 
         if original_beam_template is not None:
             print("The argument `original_beam_template` is now deprecated and will not be used for calibration")
-        center_x, _, center_z = torch.tensor(self.dose_grid_spacing) * (torch.tensor(self.dose_grid_shape)) / 2
-        iso_center = (center_x.item(), 100.0, center_z.item())
-        beam = Beam.create(0.0, self.machine_config.number_of_leaf_pairs, 0.0, (100.0, 100.0), iso_center=iso_center, device=self.device, dtype=self.dtype)
         if calibration_mu is None:
             calibration_mu = self.machine_config.calibration_mu
-
-        beam = replace(beam, mu=calibration_mu * beam.mu)
-        water_attenuation = torch.ones(self.dose_grid_shape).to(self.device).to(self.dtype)
-
-        self.layers_initialized = False
-
-        # the calibration phantom is water to the grid edge, which is not the caller's
-        # patient leaving the rotation cylinder
-        self._clip_warned = True
-        dose = self.compute_dose(
-            beam,
-            density_image=water_attenuation,
-            overwrite=True
-        )
-
-        # Get center dose (at 10cm depth - index 50 for 100 voxels)
-        center_dose = dose[0, *self.iso_center_voxel].detach().cpu().numpy().item()
+        center_dose = self._reference_center_dose(calibration_mu)
 
         # Calculate calibration factor
         # This gives the factor to normalize to 1 Gy per MU at reference conditions
@@ -612,10 +593,59 @@ class PhotonBaseEngine(nn.Module):
                 print(f"Calibration failed. Adjusting calibration factor to: {calibration_factor}")
             self.machine_config.mean_photon_energy_MeV = calibration_factor
 
-        self._clip_warned = False
+    #: Engine attributes that calibrate() swaps out while it computes the reference
+    #: field and puts back afterwards, together with the layers (``_modules``).
+    _CALIBRATION_RESTORED_STATE = (
+        "dtype", "number_of_beams", "gantry_angles", "collimator_angles", "field_size",
+        "SID", "iso_center", "layers_initialized", "_chunk_geometry_cache",
+        "_chunk_geometry_cache_key", "_clip_warned",
+    )
 
-        # Reset layers to apply new beam sequence
-        self.layers_initialized = False
+    def _reference_center_dose(self, calibration_mu: float) -> float:
+        """Isocentre dose of the 10x10 water reference field, computed in float32 or better.
+
+        The engine dtype is promoted to at least float32 for this one forward pass:
+        a float16 readout of the uncalibrated reference (~3500) is only good to about
+        1e-3, and its rounding depends on the summation order, so two float16 engines
+        that sum differently (conv backend, chunking, grid) would get calibration
+        factors -- and so absolute dose scales -- that differ by up to ~0.1 %.
+
+        The pass runs on freshly built layers. The engine's own layers, dtype and
+        beam geometry are set aside first and restored afterwards (also on error),
+        so the engine is left exactly as it was apart from the energy scale.
+
+        Args:
+            calibration_mu: MU of the reference field, in units of the beam template MU.
+
+        Returns:
+            float: Dose in the isocentre voxel at 10 cm depth, before calibration.
+        """
+        saved_state = {name: getattr(self, name, None) for name in self._CALIBRATION_RESTORED_STATE}
+        saved_modules = self._modules
+        self._modules = type(saved_modules)()
+        try:
+            self.dtype = torch.promote_types(self.dtype, torch.float32)
+            self.layers_initialized = False
+            self._chunk_geometry_cache = None
+            self._chunk_geometry_cache_key = None
+            # the calibration phantom is water to the grid edge, which is not the
+            # caller's patient leaving the rotation cylinder
+            self._clip_warned = True
+
+            center_x, _, center_z = torch.tensor(self.dose_grid_spacing) * (torch.tensor(self.dose_grid_shape)) / 2
+            iso_center = (center_x.item(), 100.0, center_z.item())
+            beam = Beam.create(0.0, self.machine_config.number_of_leaf_pairs, 0.0, (100.0, 100.0),
+                               iso_center=iso_center, device=self.device, dtype=self.dtype)
+            beam = replace(beam, mu=calibration_mu * beam.mu)
+            water_attenuation = torch.ones(self.dose_grid_shape, device=self.device, dtype=self.dtype)
+            with torch.no_grad():
+                dose = self.compute_dose(beam, density_image=water_attenuation, overwrite=True)
+            # Dose at 10 cm depth: the calibration isocentre sits 100 mm into the water.
+            return float(dose[0, *self.iso_center_voxel])
+        finally:
+            self._modules = saved_modules
+            for name, value in saved_state.items():
+                setattr(self, name, value)
 
     # ------------------------------------------------------------------
     # Pipeline-specific hooks (implemented by concrete engines)

@@ -271,22 +271,22 @@ class FluenceMapLayer(nn.Module):
         # aperture: [B*G, W, H, 1] → [B*G, 1, H, W]
         aperture = mask.permute(0, 3, 2, 1)
 
-        # ── Estimate jaw field sizes for OF / Sc (from the jaw mask alone) ──────
+        # ── Estimate field sizes for OF / Sc ─────────────────────────────────────
         need_field_size = self.use_output_factor or self.use_sc_model
         if need_field_size:
+            # X field size comes from the aperture projected onto W (dim=3). Only the
+            # Y jaws are modelled, for every machine, so the MLC opening is the only X
+            # information: exact where the MLC defines X (e.g. Elekta Agility), an
+            # approximation where X jaws sit outside the MLC opening.
+            field_size_x_mm = estimate_field_size_1d(
+                aperture.mean(dim=2).squeeze(1), self.pixel_size_mm
+            )
             if jaw_positions is not None:
-                # jaw_mask is [B*G, W, H, 1]; average over the orthogonal axis
-                field_size_x_mm = estimate_field_size_1d(
-                    jaw_mask.permute(0, 2, 1, 3).mean(dim=1).squeeze(2), self.pixel_size_mm
-                )
+                # Y (jaw) field size from jaw_mask [B*G, W, H, 1] averaged over W (dim=1)
                 field_size_y_mm = estimate_field_size_1d(
-                    jaw_mask.mean(dim=2).squeeze(2), self.pixel_size_mm
+                    jaw_mask.mean(dim=1).squeeze(2), self.pixel_size_mm
                 )
             else:
-                # No jaws: use the MLC aperture projected profiles
-                field_size_x_mm = estimate_field_size_1d(
-                    aperture.mean(dim=2).squeeze(1), self.pixel_size_mm
-                )
                 field_size_y_mm = estimate_field_size_1d(
                     aperture.mean(dim=3).squeeze(1), self.pixel_size_mm
                 )

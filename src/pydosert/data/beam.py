@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from pydosert.exceptions import GeometryError, ShapeError
+from pydosert.geometry.rotations import geometry_dtype
 
 if TYPE_CHECKING:
     from pydosert.data import MachineConfig
@@ -386,10 +387,13 @@ class BeamSequence:
             ... )
         """
         # Convert gantry angles to tensor in radians
+        # Angles stay >= float32 whatever the plan dtype (geometry_dtype): in float16 a
+        # 270 deg gantry angle is 269.92 deg, in bfloat16 ~270.4 deg.
+        angle_dtype = geometry_dtype(dtype)
         if isinstance(gantry_angles_deg, list):
-            gantry_angles = torch.tensor(gantry_angles_deg, dtype=dtype, device=device)
+            gantry_angles = torch.tensor(gantry_angles_deg, dtype=angle_dtype, device=device)
         else:
-            gantry_angles = gantry_angles_deg.to(dtype=dtype, device=device)
+            gantry_angles = gantry_angles_deg.to(dtype=angle_dtype, device=device)
             # Assume already in radians if tensor
         gantry_angles = torch.deg2rad(gantry_angles)
 
@@ -411,11 +415,11 @@ class BeamSequence:
         
         # Handle beam limiting device angles
         if collimator_angles_deg is None:
-            collimator_angles = torch.zeros(num_cps, device=device, dtype=dtype)
+            collimator_angles = torch.zeros(num_cps, device=device, dtype=angle_dtype)
         elif isinstance(collimator_angles_deg, list):
-            collimator_angles = torch.tensor(collimator_angles_deg, dtype=dtype, device=device)
+            collimator_angles = torch.tensor(collimator_angles_deg, dtype=angle_dtype, device=device)
         else:
-            collimator_angles = collimator_angles_deg.to(dtype=dtype, device=device)
+            collimator_angles = collimator_angles_deg.to(dtype=angle_dtype, device=device)
         collimator_angles = torch.deg2rad(collimator_angles)
         
         # Set requires_grad
@@ -632,13 +636,13 @@ class BeamSequence:
 
         gantry_angles = torch.tensor(
             [b.gantry_angle for b in beams],
-            dtype=beams[0].dtype,
+            dtype=geometry_dtype(beams[0].dtype),
             device=beams[0].device,
         )
 
         collimator_angles = torch.tensor(
             [b.collimator_angle for b in beams],
-            dtype=beams[0].dtype,
+            dtype=geometry_dtype(beams[0].dtype),
             device=beams[0].device,
         )
 
@@ -821,20 +825,30 @@ class BeamSequence:
 
     def to(self, device: torch.device | str) -> BeamSequence:
         """
-        Move all tensors to a different device.
+        Move all tensors to a different device (or, given a dtype, cast them).
+
+        Casting to a dtype below float32 leaves the gantry and collimator angles in
+        float32: they are geometry, not optimisation variables (see geometry_dtype).
 
         Args:
-            device (torch.device | str): Target device.
+            device (torch.device | str | torch.dtype): Target device, or dtype.
 
         Returns:
             BeamSequence: New sequence with all tensors on the target device.
         """
+        def _angles(t: torch.Tensor | None) -> torch.Tensor | None:
+            if t is None:
+                return None
+            if isinstance(device, torch.dtype):
+                return t.to(geometry_dtype(device))
+            return t.to(device)
+
         return BeamSequence(
             mus=self.mus.to(device),
             leaf_positions=self.leaf_positions.to(device),
             jaw_positions=self.jaw_positions.to(device),
-            gantry_angles=self.gantry_angles.to(device) if self.gantry_angles is not None else None,
-            collimator_angles=self.collimator_angles.to(device) if self.collimator_angles is not None else None,
+            gantry_angles=_angles(self.gantry_angles),
+            collimator_angles=_angles(self.collimator_angles),
             field_size=self.field_size,
             iso_center=self.iso_center,
             sid=self.sid

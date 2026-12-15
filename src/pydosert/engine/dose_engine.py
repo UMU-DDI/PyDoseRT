@@ -23,7 +23,7 @@ from pydosert.layers.PencilBeamKernelLayer import PencilBeamKernelLayer
 from pydosert.layers.BeamWiseConvolutionalLayer import BeamWiseConvolutionalLayer
 from pydosert.layers.BeamRotationLayer import BeamRotationLayer
 from pydosert.data import Beam, BeamSequence
-from pydosert.geometry.rotations import rotate_2d_images
+from pydosert.geometry.rotations import geometry_dtype, rotate_2d_images
 
 
 class DoseEngine(PhotonBaseEngine):
@@ -61,14 +61,18 @@ class DoseEngine(PhotonBaseEngine):
         initialize_rad_depth_layer = not hasattr(self, 'rad_depth_layer')
         initialize_rotation_layer = not hasattr(self, 'rotation_layer')
 
+        # Angles are geometry: kept >= float32 whatever the engine dtype (geometry_dtype).
+        angle_dtype = geometry_dtype(self.dtype)
         if isinstance(new_beam_data, Beam):
             number_of_beams = 1
-            gantry_angles = torch.tensor([new_beam_data.gantry_angle]).to(self.dtype).to(self.device)
-            collimator_angles = torch.tensor([new_beam_data.collimator_angle]).to(self.dtype).to(self.device)
+            gantry_angles = torch.tensor([float(new_beam_data.gantry_angle)],
+                                         dtype=torch.float64).to(device=self.device, dtype=angle_dtype)
+            collimator_angles = torch.tensor([float(new_beam_data.collimator_angle)],
+                                             dtype=torch.float64).to(device=self.device, dtype=angle_dtype)
         elif isinstance(new_beam_data, BeamSequence):
             number_of_beams = len(new_beam_data)
-            gantry_angles = new_beam_data.gantry_angles
-            collimator_angles = new_beam_data.collimator_angles.to(self.dtype).to(self.device)
+            gantry_angles = new_beam_data.gantry_angles.to(device=self.device, dtype=angle_dtype)
+            collimator_angles = new_beam_data.collimator_angles.to(device=self.device, dtype=angle_dtype)
 
         if  self.number_of_beams is None or (self.number_of_beams != number_of_beams):
             initialize_rad_depth_layer = True

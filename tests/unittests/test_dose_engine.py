@@ -6,7 +6,7 @@ import pytest
 import torch
 from pydosert import DoseEngine
 from pydosert.exceptions import ShapeError
-from pydosert.data import BeamSequence
+from pydosert.data import BeamSequence, MachineConfig
 
 
 # ---------------------------------------------------------------------------
@@ -425,3 +425,110 @@ def test_calibrate_runs_and_sets_the_energy_scale(default_machine_config, defaul
     engine.calibrate(verbose=False)
     assert engine.machine_config.mean_photon_energy_MeV > 0
     assert not engine.layers_initialized
+
+
+# Grid and kernel on which, with the shipped Elekta preset, a float16 readout of the
+# reference dose rounds differently for the two conv backends (2430 vs 2428 before
+# calibrate() computed the reference in float32).
+_CAL_SHAPE = (12, 44, 44)
+_CAL_SPACING = (3.0, 3.0, 3.0)
+_CAL_KERNEL = 15
+
+
+def _calibrated_energy_scale(device, dtype, conv_backend) -> float:
+    """mean_photon_energy_MeV after calibrating a fresh DoseEngine on the reference grid."""
+    config = MachineConfig(preset="elekta_10MV.json")
+    engine = DoseEngine(config, kernel_size=_CAL_KERNEL, dose_grid_spacing=_CAL_SPACING,
+                        dose_grid_shape=_CAL_SHAPE, device=device, dtype=dtype,
+                        conv_backend=conv_backend, depth_threshold_mm=0.5)
+    engine.calibrate(verbose=False)
+    return config.mean_photon_energy_MeV
+
+
+def test_float16_calibration_is_independent_of_the_conv_backend(default_device):
+    """A float16 engine's calibration factor must not depend on summation order.
+
+    The uncalibrated reference dose is ~2400, where float16 values are 2 apart, so a
+    float16 readout differs by one ulp between backends (a 0.08 % scale difference
+    over the whole dose). calibrate() computes the reference in float32 instead, so
+    both backends land on the float32 engine's factor.
+    """
+    if default_device.type != "cuda":
+        pytest.skip("float16 engines are a GPU configuration")
+    direct = _calibrated_energy_scale(default_device, torch.float16, "direct")
+    fft = _calibrated_energy_scale(default_device, torch.float16, "fft")
+    full = _calibrated_energy_scale(default_device, torch.float32, "direct")
+    assert direct == pytest.approx(fft, rel=1e-5)
+    assert direct == pytest.approx(full, rel=1e-5)
+
+
+def _template_engine(device, dtype) -> DoseEngine:
+    """Engine built for a two-beam template, so it has layers and geometry to restore."""
+    config = MachineConfig(preset="elekta_10MV.json")
+    template = BeamSequence.create(
+        gantry_angles_deg=torch.tensor([30.0, 200.0], device=device),
+        number_of_leaf_pairs=config.number_of_leaf_pairs, open_field_size=60.0,
+        field_size=(400, 400), iso_center=(15.0, 66.0, 66.0), device=device, dtype=dtype)
+    return DoseEngine(config, kernel_size=_CAL_KERNEL, dose_grid_spacing=_CAL_SPACING,
+                      dose_grid_shape=_CAL_SHAPE, beam_template=template,
+                      device=device, dtype=dtype), template
+
+
+def _engine_state(engine) -> dict:
+    """Layers (by identity), dtype and beam geometry calibrate() must leave untouched."""
+    return {
+        "modules": {name: id(module) for name, module in engine.named_children()},
+        "dtype": engine.dtype,
+        "number_of_beams": engine.number_of_beams,
+        "gantry_angles": engine.gantry_angles.clone(),
+        "iso_center": engine.iso_center,
+        "field_size": engine.field_size,
+        "layers_initialized": engine.layers_initialized,
+    }
+
+
+def _assert_same_state(before: dict, after: dict) -> None:
+    assert after["modules"] == before["modules"]
+    assert after["gantry_angles"].dtype == before["gantry_angles"].dtype
+    assert torch.equal(after["gantry_angles"], before["gantry_angles"])
+    for key in ("dtype", "number_of_beams", "iso_center", "field_size", "layers_initialized"):
+        assert after[key] == before[key], key
+
+
+@pytest.mark.filterwarnings("ignore:.*lost when a slice is rotated")
+def test_calibrate_restores_the_engine_layers_and_geometry(default_device):
+    """calibrate() runs on its own layers; the template's layers, dtype and geometry
+    are put back, so the engine computes the template's dose straight away and the
+    dose scales by exactly the change in the energy scale."""
+    engine, template = _template_engine(default_device, torch.float32)
+    ct = torch.ones((1, *_CAL_SHAPE), device=default_device)
+    before = _engine_state(engine)
+    dose_before = engine.compute_dose(template, ct).detach()
+    scale_before = engine.machine_config.mean_photon_energy_MeV
+
+    engine.calibrate(verbose=False)
+
+    _assert_same_state(before, _engine_state(engine))
+    ratio = engine.machine_config.mean_photon_energy_MeV / scale_before
+    assert ratio != 1.0
+    dose_after = engine.compute_dose(template, ct).detach()
+    torch.testing.assert_close(dose_after, dose_before * ratio, rtol=1e-5, atol=0.0)
+
+
+def test_calibrate_restores_the_engine_state_when_the_reference_fails(default_device, monkeypatch):
+    """An error in the reference forward pass must not leave the float32 reference
+    layers, dtype or geometry behind (float16 on GPU, where the dtype is swapped)."""
+    dtype = torch.float16 if default_device.type == "cuda" else torch.float32
+    engine, _ = _template_engine(default_device, dtype)
+    before = _engine_state(engine)
+    scale_before = engine.machine_config.mean_photon_energy_MeV
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("reference pass failed")
+
+    monkeypatch.setattr(engine, "compute_dose", fail)
+    with pytest.raises(RuntimeError, match="reference pass failed"):
+        engine.calibrate(verbose=False)
+
+    _assert_same_state(before, _engine_state(engine))
+    assert engine.machine_config.mean_photon_energy_MeV == scale_before

@@ -38,18 +38,16 @@ def soft_min(a, b, sharpness=10.0):
 
 def fractional_box_overlap(d, left, right, min_value=0.0, max_value=1.0, pixel_size=1.0) -> torch.Tensor:
     """
-    Compute the fractional overlap of a pixel with a 1-D box aperture.
+    Compute the exact fractional overlap of a pixel with a 1-D box aperture.
 
     All inputs must be in the same physical units (mm).  The pixel centred at
     ``d`` spans ``[d - pixel_size/2,  d + pixel_size/2]``.  The aperture spans
     ``[left, right]``.
 
-    The effective aperture is extended by ``pixel_size/2`` on each side so
-    that a pixel whose centre coincides with ``left`` or ``right`` receives a
-    50 % fractional overlap.  This means the 50 % crossing of the rendered
-    step-function aperture is at ``left - pixel_size/2`` and
-    ``right + pixel_size/2`` — i.e. half a pixel *outside* the nominal leaf
-    position.
+    A pixel whose centre coincides with ``left`` or ``right`` overlaps the
+    aperture over half of its width and receives a 50 % fractional overlap; a
+    closed aperture (``left == right``) has zero overlap and evaluates to
+    ``min_value`` everywhere.
 
     Args:
         d (torch.Tensor): Pixel centre positions (mm), any shape broadcastable
@@ -70,11 +68,8 @@ def fractional_box_overlap(d, left, right, min_value=0.0, max_value=1.0, pixel_s
     bin_start = d - half_w
     bin_end   = d + half_w
 
-    # Extend the aperture by half a pixel on each side.  This places the 50 %
-    # crossing at ±half_w outside the nominal leaf position and provides smooth
-    # sub-pixel interpolation when leaf edges fall between pixel centres.
-    overlap_start = torch.maximum(left - half_w, bin_start)
-    overlap_end   = torch.minimum(right + half_w, bin_end)
+    overlap_start = torch.maximum(left, bin_start)
+    overlap_end   = torch.minimum(right, bin_end)
     frac = torch.clamp(overlap_end - overlap_start, min=0.0) / pixel_size
 
     return torch.clamp(frac, min=min_value, max=max_value)
