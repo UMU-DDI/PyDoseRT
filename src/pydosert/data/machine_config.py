@@ -51,8 +51,12 @@ class MachineConfig(BaseSettings):
         leaf_widths (Optional[list[float]]): Per-leaf widths (mm), length N.
         profile_corrections (Optional[list[list[float]]]): Off-axis correction data
             as [distances_mm, correction_ratios].
-        output_factors (Optional[list[list[float]]]): Output-factor LUT data as
-            [distances_mm, correction_ratios].
+        profile_params (Optional[list[float]]): Off-axis profile from three
+            parameters [A, sigma_mm, B] instead of the table; at most one of the two.
+        field_radius_mm (Optional[float]): Primary-collimator cone radius at the
+            isocentre (mm); the off-axis correction is zero beyond it.
+        output_factors (Optional[list[list[float]]]): Output-factor table
+            [side_lengths_mm, factors], linearly interpolated.
         dlg_mm (Optional[float]): Dosimetric leaf gap (mm); each MLC bank is shifted
             outward by half this value.
         sc_source_sigma_mm (Optional[list[float]]): Effective source sigma at
@@ -135,9 +139,31 @@ class MachineConfig(BaseSettings):
         default=None,
         description="Off-axis correction data: [distances_mm, correction_ratios]"
     )
+    profile_params: Optional[list[float]] = Field(
+        default=None,
+        description=(
+            "Off-axis profile from three parameters [A, sigma_mm, B] instead of the "
+            "profile_corrections table: f(r) = 1 + A (1 - exp(-(r/sigma)^2)) + B (r/100mm)^2, "
+            "clamped at 0 and 1 on the axis "
+            "(pydosert.physics.fluence.fluence_modeling.profile_map_from_params). "
+            "fit_profile_params fits them to a table. Set at most one of the two."
+        ),
+    )
+    field_radius_mm: Optional[float] = Field(
+        default=None,
+        description=(
+            "Primary-collimator cone radius at the isocentre in mm; the off-axis correction is "
+            "zero beyond it. Hardware geometry, not fitted: a measured profile table carries "
+            "the same taper in its far end, where profile_params does not."
+        ),
+    )
     output_factors: Optional[list[list[float]]] = Field(
         default=None,
-        description="Off-axis correction data: [distances_mm, correction_ratios]"
+        description=(
+            "Output-factor table [side_lengths_mm, factors], 1 at 100 mm, linearly interpolated "
+            "(and extended linearly beyond its ends) at both side lengths of each aperture; the "
+            "fluence is multiplied by the mean of the two."
+        ),
     )
     dlg_mm: Optional[float] = Field(
         default=None,
@@ -207,6 +233,22 @@ class MachineConfig(BaseSettings):
         if not isinstance(data, dict):
             raise ValueError(f"Preset '{name_or_path}' must contain a JSON object at the top level.")
         return data
+
+    @model_validator(mode="after")
+    def _one_profile_model(self) -> "MachineConfig":
+        if self.profile_corrections is not None and self.profile_params is not None:
+            raise ValueError(
+                "profile_corrections and profile_params are both set; give one and set "
+                "the other to None (e.g. MachineConfig(preset=..., profile_corrections=None))."
+            )
+        if self.profile_params is not None:
+            if len(self.profile_params) != 3:
+                raise ValueError("profile_params takes three values: [A, sigma_mm, B].")
+            if self.profile_params[1] <= 0.0:
+                raise ValueError("profile_params: sigma_mm must be positive.")
+        if self.field_radius_mm is not None and self.field_radius_mm <= 0.0:
+            raise ValueError("field_radius_mm must be positive.")
+        return self
 
     @model_validator(mode="before")
     @classmethod

@@ -8,7 +8,8 @@ from typing import Optional, Tuple
 import numpy as np
 import torch
 from scipy.interpolate import interp1d
-from typing import List, Tuple, Optional
+from scipy.optimize import least_squares
+from typing import List, Tuple, Optional, Sequence
 
 def compute_profile_ratios(
     measured_profile: np.ndarray,
@@ -119,6 +120,129 @@ def get_output_factor(field_size_mlc_mm, field_size_jaw_mm, output_factors):
     t = (field_size_jaw_mm - x0) / (x1 - x0)
     OF_jaw = y0 + t * (y1 - y0)
     return (OF_mlc + OF_jaw) / 2
+
+
+PROFILE_RADIUS_SCALE_MM = 100.0
+
+
+def profile_map_from_params(
+    params: "Sequence[float] | torch.Tensor",
+    image_shape: Tuple[int, int],
+    pixel_size_mm: float,
+    field_radius_mm: Optional[float] = None,
+    center: Optional[Tuple[float, float]] = None,
+) -> torch.Tensor:
+    r"""
+    Radial off-axis correction map from three parameters, in place of a ``profile_corrections`` table.
+
+    The flattening filter leaves the beam with horns: the primary fluence rises away from the
+    central axis, by a few percent at 10 cm, and the table of a machine config samples that
+    rise. Measured tables rise steeply at first, flatten, and then turn over towards the field
+    edge, which is the shape of
+
+    .. math:: f(r) = 1 + A\left[1 - e^{-(r/\sigma)^2}\right]
+                       + B\left(\frac{r}{100\,\mathrm{mm}}\right)^2 ,
+
+    clamped at 0. ``params = [A, sigma_mm, B]``:
+
+    - ``A`` (dimensionless), how far the horns rise before they flatten.
+    - ``sigma_mm`` (mm), the distance over which they get there: at ``sigma`` the rise is 63 %
+      of ``A``, by ``2 sigma`` it is done.
+    - ``B``, a slow quadratic on top, negative where the profile turns over again further out.
+
+    :math:`f(0) = 1` whatever the parameters, so the on-axis point ``calibrate()`` uses is
+    untouched, and only even powers of :math:`r` appear: the beam is radially symmetric, so
+    the profile has no slope on the axis.
+
+    Three numbers instead of a table, differentiable in all three, which is what a fit needs.
+    Fitted to the shipped tables (``fit_profile_params``) it is within 1.4 % of every entry of
+    ``varian_10MV`` and 1.0 % of ``elekta_10MV``, against 1.8 % and 2.3 % for the two-coefficient
+    polynomial of the commissioning branch; the tables carry measurement wiggles of a few tenths
+    of a percent that no smooth curve follows.
+
+    The taper to zero that a measured table carries at its far end is NOT part of this: it is
+    the primary collimator's cone, hardware rather than beam shape, and ``field_radius_mm`` clips
+    it instead. Without a radius the curve simply continues, so set one whenever the fluence map
+    reaches past the cone.
+
+    Args:
+        params: ``[A, sigma_mm, B]``, floats or a tensor (gradients flow to a tensor).
+        image_shape: ``(height, width)`` of the fluence map in pixels.
+        pixel_size_mm: Physical size of one pixel in mm.
+        field_radius_mm: Cone radius at the isocentre in mm; beyond it the map is 0.
+            None leaves the curve unclipped.
+        center: ``(y, x)`` centre in pixels; None uses the image centre.
+
+    Returns:
+        torch.Tensor: The correction at every pixel, shape ``image_shape``.
+    """
+    height, width = image_shape
+    cy, cx = (height / 2.0, width / 2.0) if center is None else center
+    amplitude, sigma_mm, quadratic = params[0], params[1], params[2]
+    device = amplitude.device if isinstance(amplitude, torch.Tensor) else None
+    y = torch.arange(height, dtype=torch.float32, device=device)
+    x = torch.arange(width, dtype=torch.float32, device=device)
+    yy, xx = torch.meshgrid(y, x, indexing='ij')
+    radius_mm = torch.sqrt((yy - cy) ** 2 + (xx - cx) ** 2) * pixel_size_mm
+
+    rise = 1.0 - torch.exp(-(radius_mm / sigma_mm) ** 2)
+    correction = torch.clamp(
+        1.0 + amplitude * rise + quadratic * (radius_mm / PROFILE_RADIUS_SCALE_MM) ** 2, min=0.0)
+    if field_radius_mm is not None:
+        correction = correction * (radius_mm <= field_radius_mm).to(correction.dtype)
+    return correction
+
+
+def fit_profile_params(
+    radii_mm: "Sequence[float] | np.ndarray",
+    values: "Sequence[float] | np.ndarray",
+    value_floor: float = 0.95,
+    value_ceil: float = 1.2,
+) -> list[float]:
+    """
+    Fit ``[A, sigma_mm, B]`` of ``profile_map_from_params`` to a profile-correction table.
+
+    Only the beam's own shape is fitted: the points from the central axis up to (excluding) the
+    first that falls outside ``[value_floor, value_ceil]``. That drops the taper to zero a
+    measured table carries at the primary-collimator cone, which belongs to ``field_radius_mm``
+    -- fitting through it would bend the horns to chase an edge. Least squares on the difference
+    in percent, from several starting widths, since the fit has local minima.
+
+    Args:
+        radii_mm: Off-axis distances of the table (mm), as ``profile_corrections[0]``.
+        values: Its correction ratios, as ``profile_corrections[1]``.
+        value_floor: The first value below this ends the fitted region.
+        value_ceil: The first value above this ends the fitted region.
+
+    Returns:
+        list[float]: ``[A, sigma_mm, B]``.
+    """
+    radii = np.asarray(radii_mm, dtype=float)
+    vals = np.asarray(values, dtype=float)
+    end = len(vals)
+    for i, v in enumerate(vals):
+        if v < value_floor or v > value_ceil:
+            end = i
+            break
+    if end < 3:
+        raise ValueError(f"only {end} table points lie within [{value_floor}, {value_ceil}]; "
+                         "nothing to fit the three parameters to.")
+    r, y = radii[:end], vals[:end]
+
+    def residual(p):
+        f = 1.0 + p[0] * (1.0 - np.exp(-(r / p[1]) ** 2)) + p[2] * (r / PROFILE_RADIUS_SCALE_MM) ** 2
+        return 100.0 * (f - y)
+
+    best = None
+    span = max(float(r[-1]), 1.0)
+    for sigma0 in (0.1 * span, 0.3 * span, 0.6 * span, 1.2 * span):
+        fit = least_squares(residual, [float(y.max() - 1.0), sigma0, 0.0],
+                            bounds=([-np.inf, 1e-3, -np.inf], [np.inf, np.inf, np.inf]),
+                            max_nfev=20000)
+        if best is None or fit.cost < best.cost:
+            best = fit
+    return [float(best.x[0]), float(best.x[1]), float(best.x[2])]
+
 
 def create_radial_correction_map(
     sample_distances_mm: np.ndarray,

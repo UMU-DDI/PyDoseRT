@@ -25,6 +25,7 @@ from pydosert.data import MachineConfig
 from pydosert.geometry.projections import fractional_box_overlap, resample_fluence_map
 from pydosert.physics.fluence.fluence_modeling import (
     create_radial_correction_map,
+    profile_map_from_params,
     precompute_head_scatter_kernel,
     apply_head_scatter_kernels,
     get_output_factor,
@@ -34,6 +35,15 @@ from pydosert.physics.fluence.fluence_modeling import (
     precompute_directional_source_penumbra_kernels,
 )
 
+
+
+def _radius_mask(image_shape: tuple[int, int], pixel_size_mm: float, radius_mm: float) -> torch.Tensor:
+    """1 inside the cone radius about the map's centre, 0 outside."""
+    height, width = image_shape
+    y = torch.arange(height, dtype=torch.float32) - height / 2.0
+    x = torch.arange(width, dtype=torch.float32) - width / 2.0
+    yy, xx = torch.meshgrid(y, x, indexing='ij')
+    return (torch.sqrt(yy ** 2 + xx ** 2) * pixel_size_mm <= radius_mm).to(torch.float32)
 
 
 class FluenceMapLayer(nn.Module):
@@ -171,18 +181,24 @@ class FluenceMapLayer(nn.Module):
             self.output_factors = self.machine_config.output_factors
             self.use_output_factor = True
 
-        # Precompute off-axis profile correction
-        if hasattr(self.machine_config, 'profile_corrections') and (self.machine_config.profile_corrections is not None):
-            profile_correction_map = create_radial_correction_map(
-                self.machine_config.profile_corrections[0],
-                self.machine_config.profile_corrections[1],
-                self.field_size,
-                self.pixel_size_mm
-            ).unsqueeze(0).unsqueeze(0).to(self.device).to(self.dtype).detach()
+        # Precompute off-axis profile correction, from the table or its two coefficients
+        field_radius_mm = getattr(self.machine_config, 'field_radius_mm', None)
+        params = getattr(self.machine_config, 'profile_params', None)
+        table = getattr(self.machine_config, 'profile_corrections', None)
+        self.use_profile_correction = params is not None or table is not None
+        if self.use_profile_correction:
+            if params is not None:
+                profile_correction_map = profile_map_from_params(
+                    params, self.field_size, self.pixel_size_mm, field_radius_mm)
+            else:
+                profile_correction_map = create_radial_correction_map(
+                    table[0], table[1], self.field_size, self.pixel_size_mm)
+                if field_radius_mm is not None:
+                    profile_correction_map = profile_correction_map * _radius_mask(
+                        self.field_size, self.pixel_size_mm, field_radius_mm)
+            profile_correction_map = (profile_correction_map.unsqueeze(0).unsqueeze(0)
+                                      .to(self.device).to(self.dtype).detach())
             self.register_buffer("profile_correction_map", profile_correction_map)
-            self.use_profile_correction = True
-        else:
-            self.use_profile_correction = False
 
         self.mlc_transmission = self.machine_config.mlc_transmission
 
@@ -304,7 +320,7 @@ class FluenceMapLayer(nn.Module):
         #  2. profile correction  (radial off-axis factor, applied to primary)
         #  3. head-scatter blend  (1 - w)*primary + w*scatter
         #     scatter is convolved from the *original aperture* with a wide kernel
-        #  4. output factor  (Sc erf model and/or empirical LUT)
+        #  4. output factor  (Sc erf model and/or the empirical table)
         # ════════════════════════════════════════════════════════════════════════
 
         # Step 1 – source penumbra (Gaussian blur in MLC and jaw directions)

@@ -7,6 +7,7 @@ import numpy as np
 import torch
 from pydosert.data import MachineConfig
 from pydosert.layers import FluenceMapLayer
+from pydosert.physics.fluence.fluence_modeling import fit_profile_params, profile_map_from_params
 from pydosert.utils.grad_monitor import GradMonitor
 from pydosert.utils.utils import get_shapes
  
@@ -261,3 +262,74 @@ def test_jaw_defined_fields_get_their_output_factors(default_device, default_dty
         centre[side] = float(layer(leaves, jaws, x)[0, 200, 200])
     assert centre[50.0] == pytest.approx(factors[sizes.index(50.0)], rel=1e-5)
     assert centre[200.0] == pytest.approx(factors[sizes.index(200.0)], rel=1e-5)
+
+
+# --------------------------------------------------------------------------- off-axis profile
+
+PROFILE = [0.2338, 142.55, -0.047]        # varian_10MV's table, fitted
+
+
+def _profile(r_mm, p=PROFILE):
+    import math
+    return 1.0 + p[0] * (1.0 - math.exp(-(r_mm / p[1]) ** 2)) + p[2] * (r_mm / 100.0) ** 2
+
+
+def test_profile_map_is_one_on_axis_and_even_in_radius():
+    """f(0) = 1 whatever the parameters, so the reference point calibrate() uses is untouched."""
+    m = profile_map_from_params(PROFILE, (400, 400), 1.0)
+    assert float(m[200, 200]) == pytest.approx(1.0, abs=1e-6)
+    for r in (50, 100, 150):
+        assert float(m[200, 200 + r]) == pytest.approx(_profile(r), rel=1e-5)
+        assert float(m[200, 200 - r]) == pytest.approx(float(m[200 + r, 200]), rel=1e-6)
+    assert float(profile_map_from_params([0.0, 50.0, 0.0], (8, 8), 1.0).min()) == 1.0
+
+
+def test_profile_map_is_clamped_at_zero():
+    """A steep negative B would otherwise take the fluence below zero far off axis."""
+    m = profile_map_from_params([0.0, 50.0, -10.0], (400, 400), 1.0)
+    assert float(m.min()) == 0.0
+
+
+@pytest.mark.parametrize("from_coefficients", [True, False])
+def test_field_radius_clips_the_profile_map(default_device, default_dtype, from_coefficients):
+    """The primary-collimator cone zeroes the correction beyond its radius, table or polynomial."""
+    extra = ({"profile_params": PROFILE} if from_coefficients
+             else {"profile_params": None,
+                   "profile_corrections": [[0.0, 100.0, 200.0], [1.0, 1.04, 1.03]]})
+    config = MachineConfig(preset="varian_10MV", field_radius_mm=150.0, **extra)
+    layer = FluenceMapLayer(config, field_size=(400, 400), device=default_device, dtype=default_dtype)
+    m = layer.profile_correction_map[0, 0]
+    assert float(m[200, 200 + 140]) > 0.9
+    assert float(m[200, 200 + 160]) == 0.0
+
+
+def test_fit_profile_params_recovers_them_and_ignores_the_cone_taper():
+    """The taper to zero at the cone belongs to field_radius_mm, not to the horns."""
+    radii = [0.0, 25.0, 50.0, 75.0, 100.0, 125.0, 150.0, 175.0, 200.0, 220.0, 240.0]
+    values = [_profile(r) for r in radii[:-2]] + [0.6, 0.0]
+    assert fit_profile_params(radii, values) == pytest.approx(PROFILE, rel=1e-3)
+
+
+def test_profile_params_reach_the_fluence(default_device, default_dtype):
+    """The layer applies f(r) to the primary, at the radius of each pixel."""
+    config = MachineConfig(preset="varian_10MV", head_scatter_amplitude=None, head_scatter_sigma=None,
+                           penumbra_fwhm=None, output_factors=None, profile_corrections=None,
+                           profile_params=PROFILE)
+    layer = FluenceMapLayer(config, field_size=(400, 400), device=default_device, dtype=default_dtype)
+    leaves = torch.zeros(1, 1, config.number_of_leaf_pairs, 2, device=default_device, dtype=default_dtype)
+    leaves[..., 0], leaves[..., 1] = -195.0, 195.0
+    jaws = torch.tensor([[[-195.0, 195.0]]], device=default_device, dtype=default_dtype)
+    fluence = layer(leaves, jaws)[0]
+    assert float(fluence[200, 200]) == pytest.approx(1.0, rel=1e-4)
+    assert float(fluence[200, 300]) == pytest.approx(_profile(100.0), rel=1e-3)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"profile_corrections": [[0.0, 100.0], [1.0, 1.04]], "profile_params": PROFILE},   # both set
+    {"profile_params": [0.05, 90.0]},                                                  # two values, not three
+    {"profile_params": [0.05, 0.0, -0.01]},                                            # sigma must be positive
+    {"field_radius_mm": 0.0},
+])
+def test_machine_config_takes_one_valid_profile_model(kwargs):
+    with pytest.raises(ValueError, match="profile_params|profile_corrections|sigma_mm|field_radius_mm"):
+        MachineConfig(preset="varian_10MV", **kwargs)
