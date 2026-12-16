@@ -32,11 +32,13 @@ def test_contamination_raises_the_build_up_and_not_the_reference_depth(default_d
     assert float(on[51] / off[51]) == pytest.approx(1.0, abs=1e-4)  # 10 cm, the calibration depth
 
 
-def test_shipped_presets_have_no_contamination():
-    """None on every preset, so the engine computes the dose it did before."""
+def test_only_commissioned_presets_carry_contamination():
+    """The two clinical configs carry their own fitted contamination; the rest none."""
     from pydosert.data.machine_config import list_machine_presets
     for name in list_machine_presets():
-        assert MachineConfig(preset=name).electron_contamination is None
+        expected = {"elekta_10MV": [1.0326, 47.16, 10.46],
+                    "varian_10MV": [1.2, 60.0, 16.0]}.get(name)
+        assert MachineConfig(preset=name).electron_contamination == expected
 
 
 def test_pencil_depth_contamination_is_zero_in_air_and_unchanged_inside(default_device, monkeypatch):
