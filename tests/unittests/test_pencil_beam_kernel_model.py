@@ -200,3 +200,12 @@ class TestPencilBeamModel:
         # Assert
         assert isinstance(actual, np.ndarray)
         assert actual.shape == expected_shape
+
+
+def test_get_rs_uses_the_spacing_of_each_axis():
+    """Regression: rows got the W spacing and columns the H spacing (anisotropic grids only)."""
+    model = PencilBeamModel((1.25, 1.0, 2.0), 0.73, kernel_size=5)
+    rs = model.get_rs(kernel_size=(5, 5))
+    centre = rs[2, 2]
+    assert float(rs[3, 2] - centre) == pytest.approx(0.125, abs=1e-6)   # one row = 1.25 mm, in cm
+    assert float(rs[2, 3] - centre) == pytest.approx(0.2, abs=1e-6)     # one column = 2 mm
